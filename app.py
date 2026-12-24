@@ -80,6 +80,8 @@ MAX_CACHE_MB = max(50, int(os.getenv("MAX_CACHE_MB", "250")))
 MAX_DISK_FILE_MB = max(30, int(os.getenv("MAX_DISK_FILE_MB", "120")))
 MAX_DISK_DURATION_SEC = max(120, int(os.getenv("MAX_DISK_DURATION_SEC", "1200")))
 VIDEO_ZERO_DISK = os.getenv("VIDEO_ZERO_DISK", "1") == "1"
+ZERO_DISK = os.getenv("ZERO_DISK", "1") == "1"
+AUDIO_ZERO_DISK = os.getenv("AUDIO_ZERO_DISK", "1" if ZERO_DISK else "0") == "1"
 MAX_INFO_CACHE = 200
 JS_RUNTIMES = os.getenv("YTDLP_JS_RUNTIMES", "node,deno")
 URL_CACHE_TTL = 14400  # 4 hours
@@ -606,15 +608,13 @@ LIVE_STREAM_SENTINEL = "__LIVE_STREAM__"
 
 
 def _get_live_stream_plan(video_id: str, media_type: str, format_id: Optional[str] = None) -> Optional[dict]:
-    if media_type != "video":
-        return None
-    cache_key = _media_cache_key(video_id, format_id)
-    entry = RAM_CACHE["live_streams"].get(cache_key)
+    plan_key = f"{video_id}:{media_type}:{format_id or 'auto'}"
+    entry = RAM_CACHE["live_streams"].get(plan_key)
     if not entry:
         return None
     ts, plan = entry
     if time.time() - ts > URL_CACHE_TTL:
-        RAM_CACHE["live_streams"].pop(cache_key, None)
+        RAM_CACHE["live_streams"].pop(plan_key, None)
         return None
     return plan
 
@@ -1096,7 +1096,59 @@ async def get_video_info(video_id: str):
 # =========================================================
 
 async def download_audio(video_id: str, format_id: Optional[str] = None):
-    """Download audio using yt-dlp's native downloader."""
+    """Prepare audio stream (zero-disk live Google relay by default)."""
+    if AUDIO_ZERO_DISK or ZERO_DISK:
+        if _get_live_stream_plan(video_id, "audio", format_id):
+            return LIVE_STREAM_SENTINEL
+
+        task_key = f"{video_id}:audio:{format_id or 'auto'}"
+        FAILED_DOWNLOADS.pop(task_key, None)
+        async with DOWNLOAD_WORKERS:
+            if _get_live_stream_plan(video_id, "audio", format_id):
+                return LIVE_STREAM_SENTINEL
+
+            fmt_expr = f"{format_id}/bestaudio[ext=m4a]/bestaudio" if format_id else "bestaudio[ext=m4a]/bestaudio"
+            ok_probe, probe_info, probe_err = await run_ydl(
+                f"https://youtu.be/{video_id}",
+                download=False,
+                extra_opts={"skip_download": True, "format": fmt_expr},
+                timeout=INFO_TIMEOUT,
+            )
+            if ok_probe and probe_info:
+                rf = probe_info.get("requested_formats") or [probe_info]
+                est_bytes = sum((f.get("filesize") or f.get("filesize_approx") or 0) for f in rf)
+                inputs = [
+                    {
+                        "url": f["url"],
+                        "headers": dict(f.get("http_headers") or {}),
+                        "ext": (f.get("ext") or "m4a").lower(),
+                        "protocol": (f.get("protocol") or "").lower(),
+                        "filesize": f.get("filesize") or f.get("filesize_approx") or None,
+                    }
+                    for f in rf
+                    if f.get("url")
+                ]
+                if inputs:
+                    _store_ram_bucket(
+                        "live_streams",
+                        task_key,
+                        time.time(),
+                        {
+                            "inputs": inputs,
+                            "est_bytes": est_bytes or None,
+                            "duration": int(probe_info.get("duration") or 0),
+                            "is_webm": inputs[0]["ext"] == "webm",
+                            "media_type": "audio",
+                        },
+                    )
+                    log(f"📡 Zero-disk Google audio ready for {video_id} ({est_bytes / (1024 * 1024):.2f}MB)")
+                    return LIVE_STREAM_SENTINEL
+
+            err_msg = probe_err[:200] if probe_err else "Audio probe failed"
+            _set_failed_download(task_key, err_msg)
+            log(f"❌ Zero-disk audio probe failed ({video_id}): {err_msg}")
+            return None
+
     cached = _get_cached_media_path(video_id, "audio", format_id)
     if cached:
         size = os.path.getsize(cached) / (1024 * 1024)
@@ -1309,13 +1361,14 @@ async def download_video(video_id: str, format_id: Optional[str] = None):
                     is_webm = all(inp["ext"] == "webm" for inp in inputs)
                     _store_ram_bucket(
                         "live_streams",
-                        cache_key,
+                        task_key,
                         time.time(),
                         {
                             "inputs": inputs,
                             "est_bytes": est_bytes or None,
                             "duration": duration,
                             "is_webm": is_webm,
+                            "media_type": "video",
                         },
                     )
                     log(
@@ -1325,6 +1378,11 @@ async def download_video(video_id: str, format_id: Optional[str] = None):
                     return LIVE_STREAM_SENTINEL
         elif not ok_probe and probe_err:
             log(f"⚠️ Video probe failed ({video_id}): {probe_err[:160]}")
+
+        if ZERO_DISK or VIDEO_ZERO_DISK:
+            err_msg = probe_err[:200] if probe_err else "Video probe failed"
+            _set_failed_download(task_key, err_msg)
+            return None
 
         return await _download_video_to_disk_unlocked(video_id, format_id, fmt_expr)
 
@@ -1567,7 +1625,27 @@ def media_range_response(request: Request, path: str, media_type: str, filename:
     )
 
 
-async def _ytdlp_pipe_stream_response(video_id: str, fmt_expr: str):
+def _mime_for_ext(ext: str, kind: str) -> str:
+    ext = (ext or "").lower()
+    if kind == "audio":
+        return {
+            ".m4a": "audio/mp4",
+            "m4a": "audio/mp4",
+            ".mp4": "audio/mp4",
+            "mp4": "audio/mp4",
+            ".webm": "audio/webm",
+            "webm": "audio/webm",
+            ".opus": "audio/ogg",
+            "opus": "audio/ogg",
+            ".ogg": "audio/ogg",
+            "ogg": "audio/ogg",
+            ".mp3": "audio/mpeg",
+            "mp3": "audio/mpeg",
+        }.get(ext, "audio/mp4")
+    return "video/webm" if ext in (".webm", "webm") else "video/mp4"
+
+
+async def _ytdlp_pipe_stream_response(video_id: str, fmt_expr: str, kind: str = "video", ext: str = "mp4"):
     """Stream a single progressive format directly via yt-dlp stdout with zero disk usage."""
     cookie_path = MASTER_COOKIES if (MASTER_COOKIES and os.path.isfile(MASTER_COOKIES)) else None
     cmd = [
@@ -1620,23 +1698,24 @@ async def _ytdlp_pipe_stream_response(video_id: str, fmt_expr: str):
             except Exception:
                 pass
 
+    ext_clean = ext.lstrip(".") or ("m4a" if kind == "audio" else "mp4")
     return StreamingResponse(
         gen(),
         status_code=200,
-        media_type="video/mp4",
+        media_type=_mime_for_ext(ext_clean, kind),
         headers={
-            "Content-Disposition": f'inline; filename="{video_id}.mp4"',
+            "Content-Disposition": f'inline; filename="{video_id}.{ext_clean}"',
             "Cache-Control": "no-store",
         },
     )
 
 
-async def _live_progressive_proxy_response(request: Request, video_id: str, inp: dict):
+async def _live_progressive_proxy_response(request: Request, video_id: str, inp: dict, kind: str = "video"):
     """Stream a single progressive Google URL with zero ffmpeg and zero disk usage via 1MB Range chunks."""
     url = inp["url"]
     base_headers = {k: v for k, v in (inp.get("headers") or {}).items() if k.lower() != "range"}
-    ext = inp.get("ext") or "mp4"
-    media_type = "video/webm" if ext == "webm" else "video/mp4"
+    ext = (inp.get("ext") or ("m4a" if kind == "audio" else "mp4")).lstrip(".")
+    media_type = _mime_for_ext(ext, kind)
     file_size = inp.get("filesize")
 
     range_header = request.headers.get("range")
@@ -1855,24 +1934,32 @@ async def stream(
         if not plan:
             raise HTTPException(status_code=404, detail="Live stream plan expired")
         inputs = plan.get("inputs") or []
-        fmt_expr = (
-            f"{fmt_id}+bestaudio[ext=m4a]/{fmt_id}+bestaudio/{fmt_id}/best"
-            if fmt_id
-            else "bestvideo[height<=720]+bestaudio/best[height<=720]"
-        )
+        if type == "audio":
+            fmt_expr = f"{fmt_id}/bestaudio[ext=m4a]/bestaudio" if fmt_id else "bestaudio[ext=m4a]/bestaudio"
+        else:
+            fmt_expr = (
+                f"{fmt_id}+bestaudio[ext=m4a]/{fmt_id}+bestaudio/{fmt_id}/best"
+                if fmt_id
+                else "bestvideo[height<=720]+bestaudio/best[height<=720]"
+            )
         if len(inputs) == 1 and "m3u8" not in inputs[0].get("protocol", ""):
             try:
-                return await _live_progressive_proxy_response(request, video_id, inputs[0])
+                return await _live_progressive_proxy_response(request, video_id, inputs[0], kind=type)
             except HTTPException:
-                return await _ytdlp_pipe_stream_response(video_id, fmt_id or "best[height<=720]")
+                return await _ytdlp_pipe_stream_response(
+                    video_id,
+                    fmt_expr,
+                    kind=type,
+                    ext=inputs[0].get("ext") or ("m4a" if type == "audio" else "mp4"),
+                )
         try:
             return await _live_ffmpeg_stream_response(video_id, plan)
         except HTTPException:
             est_bytes = plan.get("est_bytes") or 0
-            if est_bytes and est_bytes > MAX_DISK_FILE_MB * 1024 * 1024:
+            if ZERO_DISK or VIDEO_ZERO_DISK or (est_bytes and est_bytes > MAX_DISK_FILE_MB * 1024 * 1024):
                 raise
-            # Fallback to disk mux only for small adaptive videos when upstream CDN rejects direct ffmpeg.
-            RAM_CACHE["live_streams"].pop(_media_cache_key(video_id, fmt_id), None)
+            # Fallback to disk mux only when ZERO_DISK is explicitly disabled.
+            RAM_CACHE["live_streams"].pop(f"{video_id}:{type}:{fmt_id or 'auto'}", None)
             file_path = await _download_video_to_disk(video_id, fmt_id, fmt_expr)
             if not file_path:
                 raise HTTPException(status_code=404, detail="Download failed")
@@ -2027,6 +2114,7 @@ async def health():
         "cookies_loaded": MASTER_COOKIES is not None and os.path.isfile(MASTER_COOKIES),
         "engine": "yt-dlp-inproc",
         "concurrency": YTDLP_CONCURRENCY,
+        "zero_disk": ZERO_DISK,
         "js_runtimes": JS_RUNTIMES,
         "trace": LAST_YDL_TRACE[-5:],
     }
