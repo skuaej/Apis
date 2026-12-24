@@ -4,11 +4,13 @@ Files: app.py, Dockerfile, requirements.txt, render.yaml
 
 Endpoints:
 GET /health
+GET /search?q=QUERY&limit=8
 GET /info/{video_id}
+GET /details/{video_id}
 GET /info/bulk?video_ids=ID1,ID2
-GET /download?url=YOUTUBE_URL&type=audio
-GET /download?url=YOUTUBE_URL&type=video
-GET /status/{video_id}?type=audio
+GET /download?url=YOUTUBE_URL&type=audio&format_id=OPTIONAL
+GET /download?url=YOUTUBE_URL&type=video&format_id=OPTIONAL
+GET /status/{video_id}?type=audio&format_id=OPTIONAL
 GET /stream/{video_id}?type=audio&token=TOKEN
 GET /stream/{video_id}?type=video&token=TOKEN
 GET /clear_cache

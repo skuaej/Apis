@@ -234,6 +234,101 @@
       max-height: 220px;
     }
     .hidden { display: none; }
+    .api-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .api-row input[type="text"] {
+      padding: 8px 12px;
+      font-size: 0.84rem;
+    }
+    .results-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 10px;
+      margin-top: 10px;
+    }
+    .result-item {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      padding: 10px;
+      border-radius: 12px;
+      background: var(--card-2);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      transition: border-color 0.15s ease;
+    }
+    .result-item:hover { border-color: var(--accent); }
+    .result-item img {
+      width: 112px;
+      height: 63px;
+      object-fit: cover;
+      border-radius: 8px;
+      flex-shrink: 0;
+    }
+    .result-title {
+      font-weight: 600;
+      font-size: 0.9rem;
+      margin-bottom: 4px;
+    }
+    .result-sub {
+      color: var(--muted);
+      font-size: 0.78rem;
+    }
+    .quality-cols {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 14px;
+      margin-top: 12px;
+    }
+    .quality-box {
+      background: var(--card-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+    }
+    .quality-box h3 {
+      margin: 0 0 8px;
+      font-size: 0.88rem;
+      color: var(--accent-2);
+    }
+    select {
+      width: 100%;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 9px 10px;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      margin-bottom: 8px;
+    }
+    .q-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 190px;
+      overflow-y: auto;
+    }
+    .q-item {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: rgba(11, 15, 25, 0.65);
+      border: 1px solid transparent;
+      font-size: 0.78rem;
+      cursor: pointer;
+    }
+    .q-item:hover { border-color: var(--border); }
+    .q-item.selected {
+      border-color: var(--accent);
+      background: rgba(99, 102, 241, 0.16);
+    }
   </style>
 </head>
 <body>
@@ -247,6 +342,19 @@
     </div>
 
     <div class="card">
+      <label for="apiBase">API Server (Render Cloud by default — even when opened locally)</label>
+      <div class="api-row">
+        <input id="apiBase" type="text" value="https://apis-vgdq.onrender.com" />
+        <button type="button" class="btn" onclick="setApiBase('https://apis-vgdq.onrender.com')">Render API</button>
+        <button type="button" class="btn" onclick="setApiBase(location.origin)" id="btnSameOrigin">Same Origin</button>
+      </div>
+
+      <label for="searchInput">Search YouTube</label>
+      <div class="input-row" style="margin-bottom: 14px;">
+        <input id="searchInput" type="text" placeholder="Search song or video title..." onkeydown="if(event.key==='Enter') searchVideos()" />
+        <button type="button" class="btn" id="searchBtn" onclick="searchVideos()">Search</button>
+      </div>
+
       <label for="ytUrl">YouTube URL or 11-character Video ID</label>
       <div class="input-row">
         <input id="ytUrl" type="text" placeholder="https://youtu.be/-3dKa-yYi4g" value="https://youtu.be/-3dKa-yYi4g?si=1sN9FDQJCNr7zr5F" />
@@ -259,13 +367,19 @@
       <div class="controls">
         <div class="seg" role="group" aria-label="Media type">
           <button type="button" id="btnAudio" class="active" onclick="setType('audio')">Audio</button>
-          <button type="button" id="btnVideo" onclick="setType('video')">Video (720p)</button>
+          <button type="button" id="btnVideo" onclick="setType('video')">Video</button>
         </div>
         <div class="actions">
           <button type="button" class="btn" id="infoBtn" onclick="fetchInfo()">Get Info</button>
+          <button type="button" class="btn" id="detailsBtn" onclick="fetchDetails()">Get Details</button>
           <button type="button" class="btn primary" id="streamBtn" onclick="fetchStream()">Download &amp; Play</button>
         </div>
       </div>
+    </div>
+
+    <div class="card hidden" id="searchCard">
+      <label id="searchTitle">Search Results</label>
+      <div class="results-grid" id="searchResults"></div>
     </div>
 
     <div class="card">
@@ -281,6 +395,18 @@
         <div class="meta-info">
           <p class="meta-title" id="metaTitle"></p>
           <div class="meta-sub" id="metaSub"></div>
+        </div>
+      </div>
+      <div class="quality-cols hidden" id="qualitySection">
+        <div class="quality-box">
+          <h3>Audio Quality (Low &rarr; High)</h3>
+          <select id="audioSelect" onchange="onQualitySelect('audio', this.value)"></select>
+          <div class="q-list" id="audioList"></div>
+        </div>
+        <div class="quality-box">
+          <h3>Video Quality (Low &rarr; High)</h3>
+          <select id="videoSelect" onchange="onQualitySelect('video', this.value)"></select>
+          <div class="q-list" id="videoList"></div>
         </div>
       </div>
     </div>
@@ -300,9 +426,30 @@
   </div>
 
   <script>
+    const RENDER_API = "https://apis-vgdq.onrender.com";
     let mediaType = "audio";
     let timerHandle = null;
     let startedAt = 0;
+    let selectedFormat = { audio: "", video: "" };
+
+    function getDefaultApiBase() {
+      const host = window.location.hostname;
+      if (!host || host === "127.0.0.1" || host === "localhost" || window.location.protocol === "file:") {
+        return RENDER_API;
+      }
+      return window.location.origin;
+    }
+
+    function getApiBase() {
+      const val = (document.getElementById("apiBase").value || RENDER_API).trim();
+      return val.replace(/\/+$/, "");
+    }
+
+    function setApiBase(url) {
+      if (!url || url === "null") url = RENDER_API;
+      document.getElementById("apiBase").value = url.replace(/\/+$/, "");
+      checkHealth();
+    }
 
     function setType(t) {
       mediaType = t;
@@ -344,7 +491,9 @@
     }
 
     function setBusy(busy) {
+      document.getElementById("searchBtn").disabled = busy;
       document.getElementById("infoBtn").disabled = busy;
+      document.getElementById("detailsBtn").disabled = busy;
       document.getElementById("streamBtn").disabled = busy;
     }
 
@@ -352,15 +501,24 @@
       document.getElementById("logBox").textContent = Array.isArray(lines) ? lines.join("\n") : String(lines);
     }
 
+    function escapeHtml(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
     async function checkHealth() {
       const dot = document.getElementById("healthDot");
       const txt = document.getElementById("healthText");
+      const base = getApiBase();
       try {
-        const res = await fetch("/health");
+        const res = await fetch(`${base}/health`);
         const data = await res.json();
         dot.className = "dot " + (res.ok && data.cookies_loaded ? "ok" : "err");
         txt.textContent = res.ok
-          ? `Online | cookies=${data.cookies_loaded ? "yes" : "no"} | ${data.engine || "yt-dlp"}`
+          ? `Online (${new URL(base).host}) | cookies=${data.cookies_loaded ? "yes" : "no"} | c=${data.concurrency || 1}`
           : `Health HTTP ${res.status}`;
       } catch (e) {
         dot.className = "dot err";
@@ -368,19 +526,116 @@
       }
     }
 
-    async function fetchInfo() {
-      const raw = document.getElementById("ytUrl").value;
-      const vid = extractId(raw);
-      if (!vid) return;
+    function renderInfoHeader(data, fallbackId) {
+      document.getElementById("infoCard").classList.remove("hidden");
+      document.getElementById("thumbImg").src = data.thumbnail || "";
+      document.getElementById("metaTitle").textContent = data.title || fallbackId;
+      document.getElementById("metaSub").textContent =
+        `Channel: ${data.channel || "Unknown"} | Duration: ${data.duration || "0:00"} | Views: ${(data.views || 0).toLocaleString()} | ID: ${data.video_id}`;
+    }
 
+    function onQualitySelect(kind, fmtId) {
+      selectedFormat[kind] = fmtId || "";
+      if (kind === "audio" || kind === "video") setType(kind);
+      const sel = document.getElementById(kind === "audio" ? "audioSelect" : "videoSelect");
+      if (sel.value !== selectedFormat[kind]) sel.value = selectedFormat[kind];
+      const list = document.getElementById(kind === "audio" ? "audioList" : "videoList");
+      for (const el of list.querySelectorAll(".q-item")) {
+        el.classList.toggle("selected", el.dataset.fmt === selectedFormat[kind]);
+      }
+    }
+
+    function renderQualityColumn(kind, formats) {
+      const selectEl = document.getElementById(kind === "audio" ? "audioSelect" : "videoSelect");
+      const listEl = document.getElementById(kind === "audio" ? "audioList" : "videoList");
+      selectedFormat[kind] = "";
+      selectEl.innerHTML = `<option value="">Auto (${kind === "audio" ? "Best Audio" : "Best <=720p"})</option>`;
+      listEl.innerHTML = "";
+
+      for (const f of formats || []) {
+        const sizeTxt = f.filesize_mb ? `${f.filesize_mb} MB` : "size n/a";
+        const opt = document.createElement("option");
+        opt.value = f.format_id;
+        opt.textContent = `${f.label} (${sizeTxt}) [${f.format_id}]`;
+        selectEl.appendChild(opt);
+
+        const row = document.createElement("div");
+        row.className = "q-item";
+        row.dataset.fmt = f.format_id;
+        const codec = kind === "audio" ? (f.acodec || "") : `${f.vcodec || ""}`.split(".")[0];
+        row.innerHTML = `<span>${escapeHtml(f.label)} <small style="color:var(--muted)">(${escapeHtml(codec)})</small></span><span style="color:var(--accent-2)">${escapeHtml(sizeTxt)}</span>`;
+        row.onclick = () => onQualitySelect(kind, f.format_id);
+        listEl.appendChild(row);
+      }
+    }
+
+    async function searchVideos() {
+      const q = document.getElementById("searchInput").value.trim();
+      if (!q) return;
+      const base = getApiBase();
       setBusy(true);
-      startTimer("Fetching video info...");
-      const logs = [`GET /info/${encodeURIComponent(vid)}`];
+      startTimer(`Searching "${q}"...`);
+      const logs = [`GET ${base}/search?q=${encodeURIComponent(q)}&limit=8`];
       writeLog(logs);
 
       try {
         const t0 = performance.now();
-        const res = await fetch(`/info/${encodeURIComponent(vid)}`);
+        const res = await fetch(`${base}/search?q=${encodeURIComponent(q)}&limit=8`);
+        const data = await res.json();
+        const dt = ((performance.now() - t0) / 1000).toFixed(2);
+        logs.push(`HTTP ${res.status} in ${dt}s (${(data.results || []).length} results)`);
+        writeLog(logs);
+
+        const card = document.getElementById("searchCard");
+        const grid = document.getElementById("searchResults");
+        grid.innerHTML = "";
+        if (!data.success || !(data.results || []).length) {
+          card.classList.add("hidden");
+          stopTimer("No search results");
+          return;
+        }
+
+        document.getElementById("searchTitle").textContent = `Search Results (${data.results.length})`;
+        for (const item of data.results) {
+          const el = document.createElement("div");
+          el.className = "result-item";
+          el.innerHTML = `
+            <img src="${escapeHtml(item.thumbnail)}" alt="thumb" />
+            <div>
+              <div class="result-title">${escapeHtml(item.title)}</div>
+              <div class="result-sub">${escapeHtml(item.channel)} · ${escapeHtml(item.duration)} · ${(item.views || 0).toLocaleString()} views · ${escapeHtml(item.video_id)}</div>
+            </div>`;
+          el.onclick = () => {
+            document.getElementById("ytUrl").value = item.url;
+            fetchDetails();
+          };
+          grid.appendChild(el);
+        }
+        card.classList.remove("hidden");
+        stopTimer(`Found ${data.results.length} results in ${dt}s`);
+      } catch (e) {
+        logs.push("Error: " + e.message);
+        writeLog(logs);
+        stopTimer("Search failed");
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    async function fetchInfo() {
+      const raw = document.getElementById("ytUrl").value;
+      const vid = extractId(raw);
+      if (!vid) return;
+      const base = getApiBase();
+
+      setBusy(true);
+      startTimer("Fetching video info...");
+      const logs = [`GET ${base}/info/${encodeURIComponent(vid)}`];
+      writeLog(logs);
+
+      try {
+        const t0 = performance.now();
+        const res = await fetch(`${base}/info/${encodeURIComponent(vid)}`);
         const data = await res.json();
         const dt = ((performance.now() - t0) / 1000).toFixed(2);
         logs.push(`HTTP ${res.status} in ${dt}s`);
@@ -388,11 +643,7 @@
         writeLog(logs);
 
         if (data.success) {
-          document.getElementById("infoCard").classList.remove("hidden");
-          document.getElementById("thumbImg").src = data.thumbnail || "";
-          document.getElementById("metaTitle").textContent = data.title || vid;
-          document.getElementById("metaSub").textContent =
-            `Channel: ${data.channel || "Unknown"} | Duration: ${data.duration || "0:00"} | Views: ${(data.views || 0).toLocaleString()} | ID: ${data.video_id}`;
+          renderInfoHeader(data, vid);
           stopTimer(`Info loaded in ${dt}s`);
         } else {
           stopTimer(`Info failed: ${data.error || "Unknown error"}`);
@@ -406,18 +657,59 @@
       }
     }
 
-    async function fetchStream() {
-      const raw = document.getElementById("ytUrl").value.trim();
-      if (!raw) return;
+    async function fetchDetails() {
+      const raw = document.getElementById("ytUrl").value;
+      const vid = extractId(raw);
+      if (!vid) return;
+      const base = getApiBase();
 
       setBusy(true);
-      startTimer(`Requesting ${mediaType} token...`);
-      const logs = [`1) GET /download?url=...&type=${mediaType}`];
+      startTimer("Fetching /details (audio & video qualities)...");
+      const logs = [`GET ${base}/details/${encodeURIComponent(vid)}`];
       writeLog(logs);
 
       try {
         const t0 = performance.now();
-        const dlRes = await fetch(`/download?url=${encodeURIComponent(raw)}&type=${encodeURIComponent(mediaType)}`);
+        const res = await fetch(`${base}/details/${encodeURIComponent(vid)}`);
+        const data = await res.json();
+        const dt = ((performance.now() - t0) / 1000).toFixed(2);
+        logs.push(`HTTP ${res.status} in ${dt}s | audio=${data.audio_count || 0} | video=${data.video_count || 0}`);
+        logs.push(JSON.stringify(data, null, 2));
+        writeLog(logs);
+
+        if (data.success) {
+          renderInfoHeader(data, vid);
+          renderQualityColumn("audio", data.audio_formats || []);
+          renderQualityColumn("video", data.video_formats || []);
+          document.getElementById("qualitySection").classList.remove("hidden");
+          stopTimer(`Details loaded in ${dt}s (${data.audio_count} audio, ${data.video_count} video)`);
+        } else {
+          stopTimer(`Details failed: ${data.error || "Unknown error"}`);
+        }
+      } catch (e) {
+        logs.push("Error: " + e.message);
+        writeLog(logs);
+        stopTimer("Details request failed");
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    async function fetchStream() {
+      const raw = document.getElementById("ytUrl").value.trim();
+      if (!raw) return;
+      const base = getApiBase();
+      const fmtId = selectedFormat[mediaType] || "";
+      const fmtParam = fmtId ? `&format_id=${encodeURIComponent(fmtId)}` : "";
+
+      setBusy(true);
+      startTimer(`Requesting ${mediaType} token from ${new URL(base).host}...`);
+      const logs = [`1) GET ${base}/download?url=...&type=${mediaType}${fmtParam}`];
+      writeLog(logs);
+
+      try {
+        const t0 = performance.now();
+        const dlRes = await fetch(`${base}/download?url=${encodeURIComponent(raw)}&type=${encodeURIComponent(mediaType)}${fmtParam}`);
         const dlData = await dlRes.json();
         const tToken = ((performance.now() - t0) / 1000).toFixed(2);
 
@@ -429,22 +721,20 @@
           return;
         }
 
-        logs.push(`Token OK in ${tToken}s (video_id=${dlData.video_id})`);
-        const streamUrl = `/stream/${encodeURIComponent(dlData.video_id)}?type=${encodeURIComponent(mediaType)}&token=${encodeURIComponent(dlData.token)}`;
-        const statusUrl = `/status/${encodeURIComponent(dlData.video_id)}?type=${encodeURIComponent(mediaType)}`;
+        logs.push(`Token OK in ${tToken}s (video_id=${dlData.video_id}, format=${dlData.format_id || "auto"})`);
+        const streamUrl = `${base}/stream/${encodeURIComponent(dlData.video_id)}?type=${encodeURIComponent(mediaType)}&token=${encodeURIComponent(dlData.token)}`;
+        const statusUrl = `${base}/status/${encodeURIComponent(dlData.video_id)}?type=${encodeURIComponent(mediaType)}${fmtParam}`;
         logs.push(`2) Waiting for server preparation (${statusUrl})`);
         writeLog(logs);
-        document.getElementById("statusText").textContent = `Preparing ${mediaType} on server...`;
+        document.getElementById("statusText").textContent = `Preparing ${mediaType} on Render...`;
 
-        // Poll /status briefly so long downloads never hit edge 502/504 timeouts.
         const maxWaitMs = 150000;
         let readyInfo = null;
         while (performance.now() - t0 < maxWaitMs) {
           const stCheck = await fetch(statusUrl);
           if (stCheck.ok) {
             readyInfo = await stCheck.json();
-            if (readyInfo.status === "ready") break;
-            if (readyInfo.status === "idle") break;
+            if (readyInfo.status === "ready" || readyInfo.status === "idle") break;
           }
           await new Promise(r => setTimeout(r, 1500));
         }
@@ -500,6 +790,10 @@
       }
     }
 
+    document.getElementById("apiBase").value = getDefaultApiBase();
+    if (window.location.protocol === "file:") {
+      document.getElementById("btnSameOrigin").style.display = "none";
+    }
     checkHealth();
   </script>
 </body>
