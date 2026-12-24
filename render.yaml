@@ -20,7 +20,7 @@ services:
       - key: VIDEO_ZERO_DISK
         value: "1"
       - key: MAX_SUBPROC_STREAMS
-        value: "2"
+        value: "1"
       - key: MAX_PROXY_STREAMS
         value: "6"
       # Optional: set COOKIES_FILE=/etc/secrets/cookies.txt
