@@ -505,7 +505,7 @@ def _build_info_payload(video_id: str, info_data: dict) -> dict:
 
 
 def _format_quality_lists(info_data: dict):
-    """Extract audio and video qualities sorted strictly from lowest to highest."""
+    """Extract all audio and video qualities sorted strictly from lowest to highest."""
     audio_map = {}
     video_map = {}
 
@@ -519,25 +519,26 @@ def _format_quality_lists(info_data: dict):
         acodec = fmt.get("acodec") or "none"
         size_bytes = fmt.get("filesize") or fmt.get("filesize_approx") or 0
         size_mb = round(size_bytes / (1024 * 1024), 2) if size_bytes else None
+        note = (fmt.get("format_note") or "").strip()
+        lang = (fmt.get("language") or "").strip()
 
         if vcodec == "none" and acodec != "none":
             abr = float(fmt.get("abr") or fmt.get("tbr") or 0)
             kbps = int(round(abr)) if abr else 0
-            key = (kbps, ext, acodec.split(".")[0])
-            entry = {
+            extra_tags = " ".join(p for p in (lang, note) if p)
+            tag_suffix = f" ({extra_tags})" if extra_tags else ""
+            audio_map[fmt_id] = {
                 "format_id": fmt_id,
                 "ext": ext,
                 "acodec": acodec,
                 "abr_kbps": round(abr, 1) if abr else 0,
                 "asr_hz": fmt.get("asr") or 0,
+                "language": lang,
                 "filesize": size_bytes or None,
                 "filesize_mb": size_mb,
-                "quality_note": fmt.get("format_note") or "",
-                "label": f"{kbps} kbps · {ext}" if kbps else f"{ext} ({acodec})",
+                "quality_note": note,
+                "label": (f"{kbps} kbps · {ext}{tag_suffix}" if kbps else f"{ext} · {acodec}{tag_suffix}"),
             }
-            prev = audio_map.get(key)
-            if not prev or (size_bytes and not prev.get("filesize")):
-                audio_map[key] = entry
 
         elif vcodec != "none" and fmt.get("height"):
             height = int(fmt.get("height") or 0)
@@ -545,10 +546,10 @@ def _format_quality_lists(info_data: dict):
             fps = int(round(fmt.get("fps") or 0))
             tbr = float(fmt.get("tbr") or fmt.get("vbr") or 0)
             has_audio = acodec != "none"
-            key = (height, fps, ext, has_audio)
+            vcodec_short = vcodec.split(".")[0]
             fps_tag = f" {fps}fps" if fps > 30 else ""
             audio_tag = " +audio" if has_audio else ""
-            entry = {
+            video_map[fmt_id] = {
                 "format_id": fmt_id,
                 "ext": ext,
                 "height": height,
@@ -561,12 +562,9 @@ def _format_quality_lists(info_data: dict):
                 "tbr_kbps": round(tbr, 1) if tbr else 0,
                 "filesize": size_bytes or None,
                 "filesize_mb": size_mb,
-                "quality_note": fmt.get("format_note") or f"{height}p",
-                "label": f"{height}p{fps_tag} · {ext}{audio_tag}",
+                "quality_note": note or f"{height}p",
+                "label": f"{height}p{fps_tag} · {ext} ({vcodec_short}){audio_tag}",
             }
-            prev = video_map.get(key)
-            if not prev or tbr > prev["tbr_kbps"]:
-                video_map[key] = entry
 
     audio_formats = sorted(
         audio_map.values(),
@@ -1301,11 +1299,20 @@ async def stream(
     # Inline disposition allows browser playback; byte ranges allow seeking.
     if type == "audio":
         ext = os.path.splitext(path)[1].lower()
-        media_type = "audio/mp4" if ext == ".m4a" else "audio/webm"
+        audio_mime = {
+            ".m4a": "audio/mp4",
+            ".mp4": "audio/mp4",
+            ".webm": "audio/webm",
+            ".opus": "audio/ogg",
+            ".ogg": "audio/ogg",
+            ".mp3": "audio/mpeg",
+        }
+        media_type = audio_mime.get(ext, "audio/mp4")
         filename = f"{video_id}{ext}"
     else:
-        media_type = "video/mp4"
-        filename = f"{video_id}.mp4"
+        ext = os.path.splitext(path)[1].lower()
+        media_type = "video/webm" if ext == ".webm" else "video/mp4"
+        filename = f"{video_id}{ext or '.mp4'}"
     return media_range_response(request, path, media_type, filename)
 
 

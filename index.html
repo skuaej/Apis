@@ -342,11 +342,10 @@
     </div>
 
     <div class="card">
-      <label for="apiBase">API Server (Render Cloud by default — even when opened locally)</label>
+      <label for="apiBase">Render API Endpoint</label>
       <div class="api-row">
-        <input id="apiBase" type="text" value="https://apis-vgdq.onrender.com" />
-        <button type="button" class="btn" onclick="setApiBase('https://apis-vgdq.onrender.com')">Render API</button>
-        <button type="button" class="btn" onclick="setApiBase(location.origin)" id="btnSameOrigin">Same Origin</button>
+        <input id="apiBase" type="text" value="https://apis-vgdq.onrender.com" readonly />
+        <button type="button" class="btn" onclick="checkHealth()">Ping Render</button>
       </div>
 
       <label for="searchInput">Search YouTube</label>
@@ -370,8 +369,8 @@
           <button type="button" id="btnVideo" onclick="setType('video')">Video</button>
         </div>
         <div class="actions">
-          <button type="button" class="btn" id="infoBtn" onclick="fetchInfo()">Get Info</button>
-          <button type="button" class="btn" id="detailsBtn" onclick="fetchDetails()">Get Details</button>
+          <button type="button" class="btn" id="infoBtn" onclick="fetchDetails()">Get Info &amp; Qualities</button>
+          <button type="button" class="btn" id="detailsBtn" onclick="fetchDetails()">Refresh /details</button>
           <button type="button" class="btn primary" id="streamBtn" onclick="fetchStream()">Download &amp; Play</button>
         </div>
       </div>
@@ -432,23 +431,8 @@
     let startedAt = 0;
     let selectedFormat = { audio: "", video: "" };
 
-    function getDefaultApiBase() {
-      const host = window.location.hostname;
-      if (!host || host === "127.0.0.1" || host === "localhost" || window.location.protocol === "file:") {
-        return RENDER_API;
-      }
-      return window.location.origin;
-    }
-
     function getApiBase() {
-      const val = (document.getElementById("apiBase").value || RENDER_API).trim();
-      return val.replace(/\/+$/, "");
-    }
-
-    function setApiBase(url) {
-      if (!url || url === "null") url = RENDER_API;
-      document.getElementById("apiBase").value = url.replace(/\/+$/, "");
-      checkHealth();
+      return RENDER_API;
     }
 
     function setType(t) {
@@ -459,6 +443,7 @@
 
     function setSample(url) {
       document.getElementById("ytUrl").value = url;
+      fetchDetails();
     }
 
     function extractId(raw) {
@@ -563,8 +548,11 @@
         row.className = "q-item";
         row.dataset.fmt = f.format_id;
         const codec = kind === "audio" ? (f.acodec || "") : `${f.vcodec || ""}`.split(".")[0];
-        row.innerHTML = `<span>${escapeHtml(f.label)} <small style="color:var(--muted)">(${escapeHtml(codec)})</small></span><span style="color:var(--accent-2)">${escapeHtml(sizeTxt)}</span>`;
-        row.onclick = () => onQualitySelect(kind, f.format_id);
+        row.innerHTML = `<span>${escapeHtml(f.label)} <small style="color:var(--muted)">(${escapeHtml(codec)} · #${escapeHtml(f.format_id)})</small></span><span style="color:var(--accent-2);white-space:nowrap">${escapeHtml(sizeTxt)} ▶</span>`;
+        row.onclick = () => {
+          onQualitySelect(kind, f.format_id);
+          fetchStream();
+        };
         listEl.appendChild(row);
       }
     }
@@ -790,10 +778,7 @@
       }
     }
 
-    document.getElementById("apiBase").value = getDefaultApiBase();
-    if (window.location.protocol === "file:") {
-      document.getElementById("btnSameOrigin").style.display = "none";
-    }
+    document.getElementById("apiBase").value = RENDER_API;
     checkHealth();
   </script>
 </body>
