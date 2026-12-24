@@ -12,6 +12,7 @@ import re
 import glob
 import secrets
 import json
+import sys
 import urllib.request
 from typing import Dict, Optional
 import yt_dlp
@@ -78,6 +79,7 @@ STREAM_WAIT_TIMEOUT = max(15, int(os.getenv("STREAM_WAIT_TIMEOUT", "85")))
 MAX_CACHE_MB = max(50, int(os.getenv("MAX_CACHE_MB", "250")))
 MAX_DISK_FILE_MB = max(30, int(os.getenv("MAX_DISK_FILE_MB", "120")))
 MAX_DISK_DURATION_SEC = max(120, int(os.getenv("MAX_DISK_DURATION_SEC", "1200")))
+VIDEO_ZERO_DISK = os.getenv("VIDEO_ZERO_DISK", "1") == "1"
 MAX_INFO_CACHE = 200
 JS_RUNTIMES = os.getenv("YTDLP_JS_RUNTIMES", "node,deno")
 URL_CACHE_TTL = 14400  # 4 hours
@@ -1181,6 +1183,74 @@ async def download_audio(video_id: str, format_id: Optional[str] = None):
 # VIDEO DOWNLOAD
 # =========================================================
 
+async def _download_video_to_disk_unlocked(video_id: str, format_id: Optional[str], fmt_expr: str) -> Optional[str]:
+    start = time.time()
+    cache_key = _media_cache_key(video_id, format_id)
+    prefix = _media_file_prefix(video_id, format_id)
+    file_path = f"{CACHE_DIR}/{prefix}.mp4"
+    task_key = f"{video_id}:video:{format_id or 'auto'}"
+
+    cached = _get_cached_media_path(video_id, "video", format_id)
+    if cached:
+        return cached
+
+    temp = f"{CACHE_DIR}/{video_id}_temp.%(ext)s"
+    cleanup_temp_files(video_id)
+
+    ok, _, err = await run_ydl(
+        f"https://youtu.be/{video_id}",
+        download=True,
+        extra_opts={
+            "format": fmt_expr,
+            "merge_output_format": "mp4",
+            "outtmpl": temp,
+            "nopart": True,
+            "continuedl": False,
+            "concurrent_fragment_downloads": 2,
+            "retries": 2,
+            "fragment_retries": 3,
+        },
+        timeout=DOWNLOAD_TIMEOUT,
+    )
+    if not ok and err:
+        log(f"yt-dlp video error ({video_id}): {err[:200]}")
+    files = glob.glob(f"{CACHE_DIR}/{video_id}_temp*")
+    valid_files = [
+        f for f in files
+        if os.path.isfile(f) and os.path.getsize(f) > 0
+        and f.endswith((".mp4", ".mkv", ".webm"))
+    ]
+
+    if ok and valid_files:
+        source = max(valid_files, key=os.path.getsize)
+        try:
+            if os.path.exists(file_path):
+                os.remove(file_path)
+            shutil.move(source, file_path)
+        except Exception as e:
+            log(f"❌ Video move failed: {e}")
+            cleanup_temp_files(video_id)
+            _set_failed_download(task_key, str(e))
+            return None
+
+        RAM_CACHE["video"][cache_key] = file_path
+        enforce_cache_limit(file_path)
+        size = os.path.getsize(file_path) / 1024 / 1024
+        total = time.time() - start
+        log(f"✅ Video success: {size:.2f}MB | {total:.2f}s | {calc_speed(size, total)}")
+        return file_path
+
+    cleanup_temp_files(video_id)
+    _set_failed_download(task_key, err[:200] if err else "Video download failed")
+    log(f"❌ Direct video download failed: {video_id}")
+    return None
+
+
+async def _download_video_to_disk(video_id: str, format_id: Optional[str], fmt_expr: str) -> Optional[str]:
+    async with DOWNLOAD_WORKERS:
+        return await _download_video_to_disk_unlocked(video_id, format_id, fmt_expr)
+
+
 async def download_video(video_id: str, format_id: Optional[str] = None):
     cached = _get_cached_media_path(video_id, "video", format_id)
     if cached:
@@ -1223,12 +1293,14 @@ async def download_video(video_id: str, format_id: Optional[str] = None):
             rf = probe_info.get("requested_formats") or [probe_info]
             est_bytes = sum((f.get("filesize") or f.get("filesize_approx") or 0) for f in rf)
             duration = int(probe_info.get("duration") or 0)
-            if est_bytes > MAX_DISK_FILE_MB * 1024 * 1024 or duration > MAX_DISK_DURATION_SEC:
+            if VIDEO_ZERO_DISK or est_bytes > MAX_DISK_FILE_MB * 1024 * 1024 or duration > MAX_DISK_DURATION_SEC:
                 inputs = [
                     {
                         "url": f["url"],
                         "headers": dict(f.get("http_headers") or {}),
                         "ext": (f.get("ext") or "mp4").lower(),
+                        "protocol": (f.get("protocol") or "").lower(),
+                        "filesize": f.get("filesize") or f.get("filesize_approx") or None,
                     }
                     for f in rf
                     if f.get("url")
@@ -1247,65 +1319,14 @@ async def download_video(video_id: str, format_id: Optional[str] = None):
                         },
                     )
                     log(
-                        f"📡 Live-stream mode for {video_id} "
-                        f"({est_bytes / (1024 * 1024):.1f}MB, {duration}s)"
+                        f"📡 Zero-disk Google stream ready for {video_id} "
+                        f"({est_bytes / (1024 * 1024):.1f}MB, {duration}s, inputs={len(inputs)})"
                     )
                     return LIVE_STREAM_SENTINEL
         elif not ok_probe and probe_err:
             log(f"⚠️ Video probe failed ({video_id}): {probe_err[:160]}")
 
-        temp = f"{CACHE_DIR}/{video_id}_temp.%(ext)s"
-        cleanup_temp_files(video_id)
-
-        ok, _, err = await run_ydl(
-            f"https://youtu.be/{video_id}",
-            download=True,
-            extra_opts={
-                "format": fmt_expr,
-                "merge_output_format": "mp4",
-                "outtmpl": temp,
-                "nopart": True,
-                "continuedl": False,
-                "concurrent_fragment_downloads": 2,
-                "retries": 2,
-                "fragment_retries": 3,
-            },
-            timeout=DOWNLOAD_TIMEOUT,
-        )
-        if not ok and err:
-            log(f"yt-dlp video error ({video_id}): {err[:200]}")
-        files = glob.glob(f"{CACHE_DIR}/{video_id}_temp*")
-        valid_files = [
-            f for f in files
-            if os.path.isfile(f) and os.path.getsize(f) > 0
-            and f.endswith((".mp4", ".mkv", ".webm"))
-        ]
-
-        if ok and valid_files:
-            source = max(valid_files, key=os.path.getsize)
-            try:
-                if os.path.exists(file_path):
-                    os.remove(file_path)
-                shutil.move(source, file_path)
-            except Exception as e:
-                log(f"❌ Video move failed: {e}")
-                cleanup_temp_files(video_id)
-                _set_failed_download(task_key, str(e))
-                return None
-
-            RAM_CACHE["video"][cache_key] = file_path
-            enforce_cache_limit(file_path)
-            size = os.path.getsize(file_path) / 1024 / 1024
-            total = time.time() - start
-            log(f"✅ Video success: {size:.2f}MB | {total:.2f}s | {calc_speed(size, total)}")
-            return file_path
-
-        cleanup_temp_files(video_id)
-        _set_failed_download(task_key, err[:200] if err else "Video download failed")
-        log(f"❌ Direct video download failed: {video_id}")
-
-    log(f"❌ Video failed: {video_id}")
-    return None
+        return await _download_video_to_disk_unlocked(video_id, format_id, fmt_expr)
 
 
 async def _acquire_and_download(video_id: str, media_type: str, format_id: Optional[str] = None):
@@ -1546,6 +1567,151 @@ def media_range_response(request: Request, path: str, media_type: str, filename:
     )
 
 
+async def _ytdlp_pipe_stream_response(video_id: str, fmt_expr: str):
+    """Stream a single progressive format directly via yt-dlp stdout with zero disk usage."""
+    cookie_path = MASTER_COOKIES if (MASTER_COOKIES and os.path.isfile(MASTER_COOKIES)) else None
+    cmd = [
+        sys.executable, "-m", "yt_dlp",
+        "--quiet", "--no-warnings", "--no-playlist",
+        "--cache-dir", YTDLP_CACHE_DIR,
+        "--js-runtimes", JS_RUNTIMES,
+        "-f", fmt_expr,
+        "-o", "-",
+        f"https://youtu.be/{video_id}",
+    ]
+    if cookie_path:
+        cmd.extend(["--cookies", cookie_path])
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        first_chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=30)
+    except Exception as exc:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()
+        raise HTTPException(status_code=502, detail=f"yt-dlp pipe timeout: {exc}")
+
+    if not first_chunk:
+        err_bytes = await proc.stderr.read()
+        await proc.wait()
+        err_txt = err_bytes.decode(errors="ignore").strip()[:200] or "Empty yt-dlp stream"
+        raise HTTPException(status_code=502, detail=err_txt)
+
+    async def gen():
+        try:
+            yield first_chunk
+            while True:
+                chunk = await proc.stdout.read(262144)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+
+    return StreamingResponse(
+        gen(),
+        status_code=200,
+        media_type="video/mp4",
+        headers={
+            "Content-Disposition": f'inline; filename="{video_id}.mp4"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+async def _live_progressive_proxy_response(request: Request, video_id: str, inp: dict):
+    """Stream a single progressive Google URL with zero ffmpeg and zero disk usage via 1MB Range chunks."""
+    url = inp["url"]
+    base_headers = {k: v for k, v in (inp.get("headers") or {}).items() if k.lower() != "range"}
+    ext = inp.get("ext") or "mp4"
+    media_type = "video/webm" if ext == "webm" else "video/mp4"
+    file_size = inp.get("filesize")
+
+    range_header = request.headers.get("range")
+    req_start = 0
+    req_end = (file_size - 1) if file_size else None
+    status_code = 200
+    if range_header:
+        match = re.match(r"bytes=(\d*)-(\d*)$", range_header.strip())
+        if match:
+            first, last = match.groups()
+            if first != "":
+                req_start = int(first)
+                if last != "":
+                    req_end = int(last)
+                status_code = 206
+
+    def fetch_chunk(start: int, end: int):
+        req = urllib.request.Request(url)
+        for k, v in base_headers.items():
+            req.add_header(k, v)
+        req.add_header("Range", f"bytes={start}-{end}")
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = resp.read()
+            cr = resp.headers.get("Content-Range", "")
+            tot = int(cr.split("/")[-1]) if "/" in cr and cr.split("/")[-1].isdigit() else None
+            return data, tot
+
+    chunk_sz = 1024 * 1024
+    first_end = min(req_start + chunk_sz - 1, req_end) if req_end is not None else (req_start + chunk_sz - 1)
+    try:
+        first_data, total_size = await asyncio.to_thread(fetch_chunk, req_start, first_end)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Google stream failed: {exc}")
+
+    if total_size:
+        file_size = total_size
+        if req_end is None or req_end >= file_size:
+            req_end = file_size - 1
+
+    resp_headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": f'inline; filename="{video_id}.{ext}"',
+        "Cache-Control": "no-store",
+    }
+    if file_size and req_end is not None:
+        resp_headers["Content-Length"] = str(max(0, req_end - req_start + 1))
+        if status_code == 206:
+            resp_headers["Content-Range"] = f"bytes {req_start}-{req_end}/{file_size}"
+
+    async def gen():
+        yield first_data
+        if req_end is None and total_size is None and len(first_data) < (first_end - req_start + 1):
+            return
+        pos = req_start + len(first_data)
+        while True:
+            if req_end is not None and pos > req_end:
+                break
+            nxt_end = min(pos + chunk_sz - 1, req_end) if req_end is not None else (pos + chunk_sz - 1)
+            expected = nxt_end - pos + 1
+            data, _ = await asyncio.to_thread(fetch_chunk, pos, nxt_end)
+            if not data:
+                break
+            yield data
+            pos += len(data)
+            if req_end is None and total_size is None and len(data) < expected:
+                break
+
+    return StreamingResponse(
+        gen(),
+        status_code=status_code,
+        media_type=media_type,
+        headers=resp_headers,
+    )
+
+
 async def _live_ffmpeg_stream_response(video_id: str, plan: dict):
     """Stream large/long videos by remuxing directly through ffmpeg without disk bloat."""
     cmd = ["ffmpeg", "-loglevel", "error"]
@@ -1688,7 +1854,29 @@ async def stream(
         plan = _get_live_stream_plan(video_id, type, fmt_id)
         if not plan:
             raise HTTPException(status_code=404, detail="Live stream plan expired")
-        return await _live_ffmpeg_stream_response(video_id, plan)
+        inputs = plan.get("inputs") or []
+        fmt_expr = (
+            f"{fmt_id}+bestaudio[ext=m4a]/{fmt_id}+bestaudio/{fmt_id}/best"
+            if fmt_id
+            else "bestvideo[height<=720]+bestaudio/best[height<=720]"
+        )
+        if len(inputs) == 1 and "m3u8" not in inputs[0].get("protocol", ""):
+            try:
+                return await _live_progressive_proxy_response(request, video_id, inputs[0])
+            except HTTPException:
+                return await _ytdlp_pipe_stream_response(video_id, fmt_id or "best[height<=720]")
+        try:
+            return await _live_ffmpeg_stream_response(video_id, plan)
+        except HTTPException:
+            est_bytes = plan.get("est_bytes") or 0
+            if est_bytes and est_bytes > MAX_DISK_FILE_MB * 1024 * 1024:
+                raise
+            # Fallback to disk mux only for small adaptive videos when upstream CDN rejects direct ffmpeg.
+            RAM_CACHE["live_streams"].pop(_media_cache_key(video_id, fmt_id), None)
+            file_path = await _download_video_to_disk(video_id, fmt_id, fmt_expr)
+            if not file_path:
+                raise HTTPException(status_code=404, detail="Download failed")
+            return media_range_response(request, file_path, "video/mp4", f"{video_id}.mp4")
 
     if not path:
         task_key = f"{video_id}:{type}:{fmt_id or 'auto'}"
@@ -1716,6 +1904,63 @@ async def stream(
         media_type = "video/webm" if ext == ".webm" else "video/mp4"
         filename = f"{video_id}{ext or '.mp4'}"
     return media_range_response(request, path, media_type, filename)
+
+
+@app.get("/direct/{video_id}")
+async def direct_google_urls(
+    video_id: str,
+    type: str = Query("video"),
+    format_id: Optional[str] = Query(None),
+):
+    """Return signed Google CDN (googlevideo.com) stream URLs solved by yt-dlp without downloading bytes."""
+    video_id = extract_video_id(video_id)
+    if not video_id or not VIDEO_ID_RE.match(video_id):
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+    if type not in ("audio", "video"):
+        raise HTTPException(status_code=400, detail="type must be audio or video")
+    fmt_id = validate_format_id(format_id)
+
+    if type == "audio":
+        fmt_expr = f"{fmt_id}/bestaudio[ext=m4a]/bestaudio" if fmt_id else "bestaudio[ext=m4a]/bestaudio"
+    else:
+        fmt_expr = (
+            f"{fmt_id}+bestaudio[ext=m4a]/{fmt_id}+bestaudio/{fmt_id}/best"
+            if fmt_id
+            else "bestvideo[height<=720]+bestaudio/best[height<=720]"
+        )
+
+    ok, info, err = await run_ydl(
+        f"https://youtu.be/{video_id}",
+        download=False,
+        extra_opts={"skip_download": True, "format": fmt_expr},
+        timeout=INFO_TIMEOUT,
+    )
+    if not ok or not info:
+        raise HTTPException(status_code=404, detail=err[:200] if err else "Extraction failed")
+
+    rf = info.get("requested_formats") or [info]
+    streams = [
+        {
+            "format_id": str(f.get("format_id") or ""),
+            "ext": f.get("ext"),
+            "height": f.get("height"),
+            "abr": f.get("abr"),
+            "vcodec": f.get("vcodec"),
+            "acodec": f.get("acodec"),
+            "filesize": f.get("filesize") or f.get("filesize_approx"),
+            "url": f.get("url"),
+            "http_headers": dict(f.get("http_headers") or {}),
+        }
+        for f in rf
+        if f.get("url")
+    ]
+    return {
+        "success": True,
+        "video_id": video_id,
+        "type": type,
+        "note": "googlevideo.com URLs are IP-bound to the server IP that extracted them; use /stream for browser playback.",
+        "streams": streams,
+    }
 
 
 # =========================================================

@@ -714,7 +714,9 @@
         const statusUrl = `${base}/status/${encodeURIComponent(dlData.video_id)}?type=${encodeURIComponent(mediaType)}${fmtParam}`;
         logs.push(`2) Waiting for server preparation (${statusUrl})`);
         writeLog(logs);
-        document.getElementById("statusText").textContent = `Preparing ${mediaType} on Render...`;
+        document.getElementById("statusText").textContent = mediaType === "video"
+          ? "Preparing zero-disk Google stream..."
+          : "Preparing audio on Render...";
 
         const maxWaitMs = 150000;
         let readyInfo = null;
@@ -739,7 +741,8 @@
 
         if (readyInfo && readyInfo.size_bytes) {
           const mb = (readyInfo.size_bytes / (1024 * 1024)).toFixed(2);
-          logs.push(`Ready: ${mb} MB in ${((t1 - t0) / 1000).toFixed(2)}s`);
+          const modeLabel = readyInfo.mode === "live_stream" ? "Zero-disk Google stream" : "Ready";
+          logs.push(`${modeLabel}: ${mb} MB in ${((t1 - t0) / 1000).toFixed(2)}s`);
         }
 
         const host = document.getElementById("playerHost");

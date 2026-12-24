@@ -7,6 +7,7 @@ GET /health
 GET /search?q=QUERY&limit=8
 GET /info/{video_id}
 GET /details/{video_id}
+GET /direct/{video_id}?type=video&format_id=OPTIONAL
 GET /info/bulk?video_ids=ID1,ID2
 GET /download?url=YOUTUBE_URL&type=audio&format_id=OPTIONAL
 GET /download?url=YOUTUBE_URL&type=video&format_id=OPTIONAL

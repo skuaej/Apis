@@ -13,5 +13,7 @@ services:
         value: "85"
       - key: MAX_CACHE_MB
         value: "250"
+      - key: VIDEO_ZERO_DISK
+        value: "1"
       # Optional: set COOKIES_FILE=/etc/secrets/cookies.txt
       # and upload cookies.txt as a Render secret file.
