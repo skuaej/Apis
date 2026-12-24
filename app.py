@@ -75,12 +75,12 @@ os.makedirs(YTDLP_CACHE_DIR, exist_ok=True)
 DOWNLOAD_WORKERS = asyncio.Semaphore(max(1, int(os.getenv("DOWNLOAD_WORKERS", "1"))))
 YTDLP_CONCURRENCY = max(1, int(os.getenv("YTDLP_CONCURRENCY", os.getenv("DOWNLOAD_WORKERS", "1"))))
 YTDLP_SEMAPHORE = asyncio.Semaphore(YTDLP_CONCURRENCY)
-SEARCH_SEMAPHORE = asyncio.Semaphore(max(1, int(os.getenv("SEARCH_CONCURRENCY", "4"))))
-MAX_SUBPROC_STREAMS = max(1, int(os.getenv("MAX_SUBPROC_STREAMS", "3")))
-MAX_PROXY_STREAMS = max(1, int(os.getenv("MAX_PROXY_STREAMS", "12")))
+SEARCH_SEMAPHORE = asyncio.Semaphore(max(1, int(os.getenv("SEARCH_CONCURRENCY", "2"))))
+MAX_SUBPROC_STREAMS = max(1, int(os.getenv("MAX_SUBPROC_STREAMS", "2")))
+MAX_PROXY_STREAMS = max(1, int(os.getenv("MAX_PROXY_STREAMS", "6")))
 SUBPROC_STREAM_SEMAPHORE = asyncio.Semaphore(MAX_SUBPROC_STREAMS)
 PROXY_STREAM_SEMAPHORE = asyncio.Semaphore(MAX_PROXY_STREAMS)
-IO_EXECUTOR = ThreadPoolExecutor(max_workers=max(16, MAX_PROXY_STREAMS * 2 + MAX_SUBPROC_STREAMS * 2))
+IO_EXECUTOR = ThreadPoolExecutor(max_workers=max(8, MAX_PROXY_STREAMS + MAX_SUBPROC_STREAMS * 3))
 INFO_TIMEOUT = max(10, int(os.getenv("INFO_TIMEOUT", "45")))
 DOWNLOAD_TIMEOUT = max(20, int(os.getenv("DOWNLOAD_TIMEOUT", "120")))
 STREAM_WAIT_TIMEOUT = max(15, int(os.getenv("STREAM_WAIT_TIMEOUT", "85")))
@@ -1808,7 +1808,7 @@ async def _live_progressive_proxy_response(
         tot = int(cr.split("/")[-1]) if "/" in cr and cr.split("/")[-1].isdigit() else None
         return data, tot
 
-    chunk_sz = 2 * 1024 * 1024
+    chunk_sz = 1024 * 1024
     first_end = min(req_start + chunk_sz - 1, req_end) if req_end is not None else (req_start + chunk_sz - 1)
     try:
         first_data, total_size = await loop.run_in_executor(IO_EXECUTOR, fetch_chunk, req_start, first_end)
