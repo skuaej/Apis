@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from fastapi import FastAPI, HTTPException, Header, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -16,7 +16,33 @@ import urllib.request
 from typing import Dict, Optional
 import yt_dlp
 
-app = FastAPI()
+try:
+    from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
+    EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = True
+except Exception:
+    pass
+
+async def _warmup_player_cache():
+    """Pre-populate preprocessed YouTube player solver cache on startup."""
+    try:
+        await run_ydl(
+            "https://youtu.be/9bZkp7q19f0",
+            download=False,
+            extra_opts={"skip_download": True},
+            timeout=INFO_TIMEOUT,
+        )
+        log("⚡ Preprocessed YouTube player cache warmed")
+    except Exception as exc:
+        log(f"⚠️ Player cache warmup skipped: {str(exc)[:120]}")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    asyncio.create_task(_warmup_player_cache())
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -426,6 +452,18 @@ def enforce_cache_limit(protect_path: Optional[str] = None):
                 RAM_CACHE["video"].pop(k, None)
             RAM_CACHE["info"].pop(vid, None)
             RAM_CACHE["details"].pop(vid, None)
+        except Exception:
+            pass
+
+    # Keep preprocessed player solver cache bounded to newest 5 player versions.
+    solver_files = sorted(
+        glob.glob(os.path.join(YTDLP_CACHE_DIR, "challenge-solver", "player*")),
+        key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0,
+        reverse=True,
+    )
+    for old_solver in solver_files[5:]:
+        try:
+            os.remove(old_solver)
         except Exception:
             pass
 
