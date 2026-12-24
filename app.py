@@ -14,6 +14,7 @@ import secrets
 import json
 import sys
 import urllib.request
+import requests
 from typing import Dict, Optional
 import yt_dlp
 
@@ -1713,7 +1714,7 @@ async def _ytdlp_pipe_stream_response(video_id: str, fmt_expr: str, kind: str = 
 
 
 async def _live_progressive_proxy_response(request: Request, video_id: str, inp: dict, kind: str = "video"):
-    """Stream a single progressive Google URL with zero ffmpeg and zero disk usage via 1MB Range chunks."""
+    """Stream a single progressive Google URL via keep-alive 2MB Range chunks with read-ahead prefetch."""
     url = inp["url"]
     base_headers = {k: v for k, v in (inp.get("headers") or {}).items() if k.lower() != "range"}
     ext = (inp.get("ext") or ("m4a" if kind == "audio" else "mp4")).lstrip(".")
@@ -1734,22 +1735,27 @@ async def _live_progressive_proxy_response(request: Request, video_id: str, inp:
                     req_end = int(last)
                 status_code = 206
 
-    def fetch_chunk(start: int, end: int):
-        req = urllib.request.Request(url)
-        for k, v in base_headers.items():
-            req.add_header(k, v)
-        req.add_header("Range", f"bytes={start}-{end}")
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            data = resp.read()
-            cr = resp.headers.get("Content-Range", "")
-            tot = int(cr.split("/")[-1]) if "/" in cr and cr.split("/")[-1].isdigit() else None
-            return data, tot
+    session = requests.Session()
+    if base_headers:
+        session.headers.update(base_headers)
 
-    chunk_sz = 1024 * 1024
+    def fetch_chunk(start: int, end: int):
+        resp = session.get(url, headers={"Range": f"bytes={start}-{end}"}, timeout=20)
+        if resp.status_code >= 400:
+            code = resp.status_code
+            resp.close()
+            raise RuntimeError(f"HTTP Error {code}")
+        data = resp.content
+        cr = resp.headers.get("Content-Range", "")
+        tot = int(cr.split("/")[-1]) if "/" in cr and cr.split("/")[-1].isdigit() else None
+        return data, tot
+
+    chunk_sz = 2 * 1024 * 1024
     first_end = min(req_start + chunk_sz - 1, req_end) if req_end is not None else (req_start + chunk_sz - 1)
     try:
         first_data, total_size = await asyncio.to_thread(fetch_chunk, req_start, first_end)
     except Exception as exc:
+        session.close()
         raise HTTPException(status_code=502, detail=f"Google stream failed: {exc}")
 
     if total_size:
@@ -1768,22 +1774,35 @@ async def _live_progressive_proxy_response(request: Request, video_id: str, inp:
             resp_headers["Content-Range"] = f"bytes {req_start}-{req_end}/{file_size}"
 
     async def gen():
-        yield first_data
-        if req_end is None and total_size is None and len(first_data) < (first_end - req_start + 1):
-            return
-        pos = req_start + len(first_data)
-        while True:
-            if req_end is not None and pos > req_end:
-                break
-            nxt_end = min(pos + chunk_sz - 1, req_end) if req_end is not None else (pos + chunk_sz - 1)
-            expected = nxt_end - pos + 1
-            data, _ = await asyncio.to_thread(fetch_chunk, pos, nxt_end)
-            if not data:
-                break
-            yield data
-            pos += len(data)
-            if req_end is None and total_size is None and len(data) < expected:
-                break
+        prefetch_task = None
+        try:
+            pos = req_start + len(first_data)
+            can_continue = not (req_end is None and total_size is None and len(first_data) < (first_end - req_start + 1))
+            if can_continue and (req_end is None or pos <= req_end):
+                nxt_end = min(pos + chunk_sz - 1, req_end) if req_end is not None else (pos + chunk_sz - 1)
+                prefetch_task = asyncio.create_task(asyncio.to_thread(fetch_chunk, pos, nxt_end))
+                prefetch_expected = nxt_end - pos + 1
+            else:
+                prefetch_expected = 0
+
+            yield first_data
+
+            while prefetch_task is not None:
+                data, _ = await prefetch_task
+                prefetch_task = None
+                if not data:
+                    break
+                pos += len(data)
+                more = not (req_end is None and total_size is None and len(data) < prefetch_expected)
+                if more and (req_end is None or pos <= req_end):
+                    nxt_end = min(pos + chunk_sz - 1, req_end) if req_end is not None else (pos + chunk_sz - 1)
+                    prefetch_expected = nxt_end - pos + 1
+                    prefetch_task = asyncio.create_task(asyncio.to_thread(fetch_chunk, pos, nxt_end))
+                yield data
+        finally:
+            if prefetch_task is not None and not prefetch_task.done():
+                prefetch_task.cancel()
+            await asyncio.to_thread(session.close)
 
     return StreamingResponse(
         gen(),
