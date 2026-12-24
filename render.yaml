@@ -6,9 +6,9 @@ services:
     healthCheckPath: /health
     envVars:
       - key: DOWNLOAD_WORKERS
-        value: "2"
+        value: "1"
       - key: YTDLP_CONCURRENCY
-        value: "2"
+        value: "1"
       - key: STREAM_WAIT_TIMEOUT
         value: "85"
       - key: MAX_CACHE_MB

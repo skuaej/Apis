@@ -2,9 +2,9 @@ from contextlib import contextmanager
 from fastapi import FastAPI, HTTPException, Header, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 import asyncio
-import ctypes
-import gc
 import os
+import signal
+import sys
 import time
 import shutil
 import re
@@ -12,7 +12,6 @@ import glob
 import secrets
 import json
 from typing import Dict, Optional
-import yt_dlp
 
 app = FastAPI()
 
@@ -33,9 +32,9 @@ YTDLP_CACHE_DIR = os.path.join(CACHE_DIR, "ytdlp_cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 os.makedirs(YTDLP_CACHE_DIR, exist_ok=True)
 
-# Keep this reasonable so Render Starter (512MB) / VPS containers do not OOM under load.
-DOWNLOAD_WORKERS = asyncio.Semaphore(max(1, int(os.getenv("DOWNLOAD_WORKERS", "2"))))
-YTDLP_CONCURRENCY = max(1, int(os.getenv("YTDLP_CONCURRENCY", os.getenv("DOWNLOAD_WORKERS", "2"))))
+# Keep concurrency at 1 by default so 512MB Render containers never OOM from concurrent deno/yt-dlp runs.
+DOWNLOAD_WORKERS = asyncio.Semaphore(max(1, int(os.getenv("DOWNLOAD_WORKERS", "1"))))
+YTDLP_CONCURRENCY = max(1, int(os.getenv("YTDLP_CONCURRENCY", os.getenv("DOWNLOAD_WORKERS", "1"))))
 YTDLP_SEMAPHORE = asyncio.Semaphore(YTDLP_CONCURRENCY)
 INFO_TIMEOUT = max(10, int(os.getenv("INFO_TIMEOUT", "35")))
 DOWNLOAD_TIMEOUT = max(20, int(os.getenv("DOWNLOAD_TIMEOUT", "120")))
@@ -232,6 +231,30 @@ def format_duration(seconds):
         return "0:00"
 
 
+_YDL_SUBPROCESS_RUNNER = r"""
+import json, sys, yt_dlp
+payload = json.loads(sys.stdin.read())
+with yt_dlp.YoutubeDL(payload["opts"]) as ydl:
+    info = ydl.extract_info(payload["url"], download=payload["download"])
+if not payload["download"]:
+    slim = {
+        "title": info.get("title", "Unknown"),
+        "duration": info.get("duration", 0),
+        "thumbnail": info.get("thumbnail", ""),
+        "thumbnails": info.get("thumbnails", [])[-3:] if info.get("thumbnails") else [],
+        "channel": info.get("channel", "Unknown"),
+        "channel_id": info.get("channel_id", ""),
+        "view_count": info.get("view_count", 0),
+        "like_count": info.get("like_count", 0),
+        "is_live": info.get("is_live", False),
+        "upload_date": info.get("upload_date", ""),
+        "description": (info.get("description") or "")[:500],
+        "tags": (info.get("tags") or [])[:10],
+    }
+    sys.stdout.write(json.dumps(slim))
+"""
+
+
 def _build_ydl_opts(cookie_file: Optional[str], extra_opts: Optional[dict] = None, remote_ejs: bool = False) -> dict:
     opts = {
         "quiet": True,
@@ -253,24 +276,59 @@ def _build_ydl_opts(cookie_file: Optional[str], extra_opts: Optional[dict] = Non
     return opts
 
 
-def _release_memory():
-    """Reclaim Python and glibc heap arenas after heavy yt-dlp/deno runs."""
-    gc.collect()
-    if os.name == "posix":
+async def _kill_process_tree(process):
+    """Terminate a timed-out yt-dlp subprocess and its children (deno/ffmpeg) immediately."""
+    if process.returncode is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
+    except ProcessLookupError:
+        pass
+    except Exception:
         try:
-            ctypes.CDLL("libc.so.6").malloc_trim(0)
+            process.kill()
         except Exception:
             pass
+    try:
+        await process.wait()
+    except Exception:
+        pass
 
 
-def _extract_sync(url: str, extra_opts: Optional[dict], remote_ejs: bool, download: bool):
-    with ytdlp_cookie_file() as cookie_file:
-        opts = _build_ydl_opts(cookie_file, extra_opts=extra_opts, remote_ejs=remote_ejs)
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                return ydl.extract_info(url, download=download)
-        finally:
-            _release_memory()
+async def _run_ydl_subprocess(url: str, opts: dict, download: bool, timeout: int):
+    payload = json.dumps({"url": url, "opts": opts, "download": download}).encode("utf-8")
+    spawn_kwargs = {"start_new_session": True} if os.name == "posix" else {}
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        _YDL_SUBPROCESS_RUNNER,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        **spawn_kwargs,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(payload), timeout=timeout)
+    except asyncio.TimeoutError:
+        await _kill_process_tree(proc)
+        raise
+    except asyncio.CancelledError:
+        await _kill_process_tree(proc)
+        raise
+
+    if proc.returncode != 0:
+        err_text = stderr.decode(errors="ignore").strip() or f"yt-dlp exited with code {proc.returncode}"
+        raise RuntimeError(err_text)
+
+    if download:
+        return None
+    raw_out = stdout.decode("utf-8", errors="ignore").strip()
+    if not raw_out:
+        raise RuntimeError("yt-dlp returned empty metadata")
+    return json.loads(raw_out)
 
 
 async def run_ydl(
@@ -280,22 +338,21 @@ async def run_ydl(
     extra_opts: Optional[dict] = None,
     timeout: int = INFO_TIMEOUT,
 ):
-    """Run yt-dlp under a global concurrency cap, falling back to remote EJS only on failure."""
+    """Run yt-dlp in an isolated short-lived subprocess under a strict concurrency cap."""
     last_error = ""
     async with YTDLP_SEMAPHORE:
         for remote_ejs in (False, True):
-            try:
-                info = await asyncio.wait_for(
-                    asyncio.to_thread(_extract_sync, url, extra_opts, remote_ejs, download),
-                    timeout=timeout,
-                )
-                return True, info, ""
-            except asyncio.TimeoutError:
-                return False, None, f"Timed out after {timeout}s"
-            except Exception as exc:
-                last_error = str(exc)
-                if not remote_ejs:
-                    log(f"⚠️ yt-dlp fast path failed, retrying with remote EJS: {last_error[:160]}")
+            with ytdlp_cookie_file() as cookie_file:
+                opts = _build_ydl_opts(cookie_file, extra_opts=extra_opts, remote_ejs=remote_ejs)
+                try:
+                    info = await _run_ydl_subprocess(url, opts, download, timeout)
+                    return True, info, ""
+                except asyncio.TimeoutError:
+                    return False, None, f"Timed out after {timeout}s"
+                except Exception as exc:
+                    last_error = str(exc)
+                    if not remote_ejs:
+                        log(f"⚠️ yt-dlp fast path failed, retrying with remote EJS: {last_error[:160]}")
     return False, None, last_error
 
 
@@ -760,7 +817,7 @@ async def download_video(video_id: str):
                 "outtmpl": temp,
                 "nopart": True,
                 "continuedl": False,
-                "concurrent_fragment_downloads": 3,
+                "concurrent_fragment_downloads": 2,
                 "retries": 2,
                 "fragment_retries": 3,
             },
@@ -1146,7 +1203,7 @@ async def health():
         "status": "ok",
         "service": "ANNIEMUSIC YouTube API",
         "cookies_loaded": MASTER_COOKIES is not None and os.path.isfile(MASTER_COOKIES),
-        "engine": "yt-dlp-inproc",
+        "engine": "yt-dlp-subproc",
     }
 
 @app.get("/ui", response_class=HTMLResponse)

@@ -8,9 +8,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg aria2 curl ca-certificates unzip \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl -fsSL https://deno.land/install.sh | sh
+RUN curl -fsSL https://deno.land/install.sh | sh && \
+    printf '#!/bin/sh\nif [ "$1" = "run" ]; then\n  shift\n  exec /root/.deno/bin/deno run --v8-flags=--max-old-space-size=128 "$@"\nfi\nexec /root/.deno/bin/deno "$@"\n' > /usr/local/bin/deno && \
+    chmod +x /usr/local/bin/deno
 
-ENV PATH="/root/.deno/bin:${PATH}"
+ENV PATH="/usr/local/bin:/root/.deno/bin:${PATH}"
 
 WORKDIR /app
 
