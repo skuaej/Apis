@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager, contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from fastapi import FastAPI, HTTPException, Header, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -74,6 +75,12 @@ os.makedirs(YTDLP_CACHE_DIR, exist_ok=True)
 DOWNLOAD_WORKERS = asyncio.Semaphore(max(1, int(os.getenv("DOWNLOAD_WORKERS", "1"))))
 YTDLP_CONCURRENCY = max(1, int(os.getenv("YTDLP_CONCURRENCY", os.getenv("DOWNLOAD_WORKERS", "1"))))
 YTDLP_SEMAPHORE = asyncio.Semaphore(YTDLP_CONCURRENCY)
+SEARCH_SEMAPHORE = asyncio.Semaphore(max(1, int(os.getenv("SEARCH_CONCURRENCY", "4"))))
+MAX_SUBPROC_STREAMS = max(1, int(os.getenv("MAX_SUBPROC_STREAMS", "3")))
+MAX_PROXY_STREAMS = max(1, int(os.getenv("MAX_PROXY_STREAMS", "12")))
+SUBPROC_STREAM_SEMAPHORE = asyncio.Semaphore(MAX_SUBPROC_STREAMS)
+PROXY_STREAM_SEMAPHORE = asyncio.Semaphore(MAX_PROXY_STREAMS)
+IO_EXECUTOR = ThreadPoolExecutor(max_workers=max(16, MAX_PROXY_STREAMS * 2 + MAX_SUBPROC_STREAMS * 2))
 INFO_TIMEOUT = max(10, int(os.getenv("INFO_TIMEOUT", "45")))
 DOWNLOAD_TIMEOUT = max(20, int(os.getenv("DOWNLOAD_TIMEOUT", "120")))
 STREAM_WAIT_TIMEOUT = max(15, int(os.getenv("STREAM_WAIT_TIMEOUT", "85")))
@@ -95,6 +102,7 @@ RAM_CACHE = {
     "details": {},
     "urls": {},
     "live_streams": {},
+    "search": {},
 }
 
 ACTIVE_DOWNLOADS: Dict[str, asyncio.Lock] = {}
@@ -828,13 +836,33 @@ async def search_youtube(
     if not query:
         raise HTTPException(status_code=400, detail="Search query is required")
 
+    cache_key = f"{query.lower()}:{limit}"
+    if cache_key in RAM_CACHE["search"]:
+        ts, cached_res = RAM_CACHE["search"][cache_key]
+        if time.time() - ts < 600:
+            return cached_res
+        RAM_CACHE["search"].pop(cache_key, None)
+
     log(f"🔎 Search request: {query[:60]} (limit={limit})")
-    ok, data, err = await run_ydl(
-        f"ytsearch{limit}:{query}",
-        download=False,
-        extra_opts={"extract_flat": True, "skip_download": True},
-        timeout=INFO_TIMEOUT,
-    )
+    loop = asyncio.get_running_loop()
+    async with SEARCH_SEMAPHORE:
+        try:
+            data = await asyncio.wait_for(
+                loop.run_in_executor(
+                    IO_EXECUTOR,
+                    _extract_sync,
+                    f"ytsearch{limit}:{query}",
+                    {"extract_flat": True, "skip_download": True},
+                    False,
+                    False,
+                    False,
+                ),
+                timeout=INFO_TIMEOUT,
+            )
+            ok, err = True, ""
+        except Exception as exc:
+            ok, data, err = False, None, str(exc)
+
     if not ok or not data:
         log(f"❌ Search failed: {err[:200]}")
         return {"success": False, "query": query, "results": [], "error": "Search failed"}
@@ -858,12 +886,17 @@ async def search_youtube(
             "url": f"https://youtu.be/{vid}",
         })
 
-    return {
+    payload = {
         "success": True,
         "query": query,
         "count": len(results),
         "results": results,
     }
+    if len(RAM_CACHE["search"]) >= 100:
+        oldest = min(RAM_CACHE["search"], key=lambda k: RAM_CACHE["search"][k][0])
+        RAM_CACHE["search"].pop(oldest, None)
+    RAM_CACHE["search"][cache_key] = (time.time(), payload)
+    return payload
 
 
 # =========================================================
@@ -1648,8 +1681,20 @@ def _mime_for_ext(ext: str, kind: str) -> str:
     return "video/webm" if ext in (".webm", "webm") else "video/mp4"
 
 
+async def _acquire_stream_slot(sem: asyncio.Semaphore, label: str):
+    try:
+        await asyncio.wait_for(sem.acquire(), timeout=10)
+    except asyncio.TimeoutError:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Server busy ({label} capacity reached), retry shortly",
+            headers={"Retry-After": "5"},
+        )
+
+
 async def _ytdlp_pipe_stream_response(video_id: str, fmt_expr: str, kind: str = "video", ext: str = "mp4"):
     """Stream a single progressive format directly via yt-dlp stdout with zero disk usage."""
+    await _acquire_stream_slot(SUBPROC_STREAM_SEMAPHORE, "subproc-stream")
     cookie_path = MASTER_COOKIES if (MASTER_COOKIES and os.path.isfile(MASTER_COOKIES)) else None
     cmd = [
         sys.executable, "-m", "yt_dlp",
@@ -1674,11 +1719,13 @@ async def _ytdlp_pipe_stream_response(video_id: str, fmt_expr: str, kind: str = 
         if proc.returncode is None:
             proc.kill()
         await proc.wait()
+        SUBPROC_STREAM_SEMAPHORE.release()
         raise HTTPException(status_code=502, detail=f"yt-dlp pipe timeout: {exc}")
 
     if not first_chunk:
         err_bytes = await proc.stderr.read()
         await proc.wait()
+        SUBPROC_STREAM_SEMAPHORE.release()
         err_txt = err_bytes.decode(errors="ignore").strip()[:200] or "Empty yt-dlp stream"
         raise HTTPException(status_code=502, detail=err_txt)
 
@@ -1700,6 +1747,7 @@ async def _ytdlp_pipe_stream_response(video_id: str, fmt_expr: str, kind: str = 
                 await proc.wait()
             except Exception:
                 pass
+            SUBPROC_STREAM_SEMAPHORE.release()
 
     ext_clean = ext.lstrip(".") or ("m4a" if kind == "audio" else "mp4")
     return StreamingResponse(
@@ -1713,8 +1761,18 @@ async def _ytdlp_pipe_stream_response(video_id: str, fmt_expr: str, kind: str = 
     )
 
 
-async def _live_progressive_proxy_response(request: Request, video_id: str, inp: dict, kind: str = "video"):
+async def _live_progressive_proxy_response(
+    request: Request,
+    video_id: str,
+    inp: dict,
+    kind: str = "video",
+    acquire_slot: bool = True,
+):
     """Stream a single progressive Google URL via keep-alive 2MB Range chunks with read-ahead prefetch."""
+    if acquire_slot:
+        await _acquire_stream_slot(PROXY_STREAM_SEMAPHORE, "proxy-stream")
+
+    loop = asyncio.get_running_loop()
     url = inp["url"]
     base_headers = {k: v for k, v in (inp.get("headers") or {}).items() if k.lower() != "range"}
     ext = (inp.get("ext") or ("m4a" if kind == "audio" else "mp4")).lstrip(".")
@@ -1753,9 +1811,11 @@ async def _live_progressive_proxy_response(request: Request, video_id: str, inp:
     chunk_sz = 2 * 1024 * 1024
     first_end = min(req_start + chunk_sz - 1, req_end) if req_end is not None else (req_start + chunk_sz - 1)
     try:
-        first_data, total_size = await asyncio.to_thread(fetch_chunk, req_start, first_end)
+        first_data, total_size = await loop.run_in_executor(IO_EXECUTOR, fetch_chunk, req_start, first_end)
     except Exception as exc:
         session.close()
+        if acquire_slot:
+            PROXY_STREAM_SEMAPHORE.release()
         raise HTTPException(status_code=502, detail=f"Google stream failed: {exc}")
 
     if total_size:
@@ -1780,7 +1840,7 @@ async def _live_progressive_proxy_response(request: Request, video_id: str, inp:
             can_continue = not (req_end is None and total_size is None and len(first_data) < (first_end - req_start + 1))
             if can_continue and (req_end is None or pos <= req_end):
                 nxt_end = min(pos + chunk_sz - 1, req_end) if req_end is not None else (pos + chunk_sz - 1)
-                prefetch_task = asyncio.create_task(asyncio.to_thread(fetch_chunk, pos, nxt_end))
+                prefetch_task = asyncio.create_task(loop.run_in_executor(IO_EXECUTOR, fetch_chunk, pos, nxt_end))
                 prefetch_expected = nxt_end - pos + 1
             else:
                 prefetch_expected = 0
@@ -1797,12 +1857,14 @@ async def _live_progressive_proxy_response(request: Request, video_id: str, inp:
                 if more and (req_end is None or pos <= req_end):
                     nxt_end = min(pos + chunk_sz - 1, req_end) if req_end is not None else (pos + chunk_sz - 1)
                     prefetch_expected = nxt_end - pos + 1
-                    prefetch_task = asyncio.create_task(asyncio.to_thread(fetch_chunk, pos, nxt_end))
+                    prefetch_task = asyncio.create_task(loop.run_in_executor(IO_EXECUTOR, fetch_chunk, pos, nxt_end))
                 yield data
         finally:
             if prefetch_task is not None and not prefetch_task.done():
                 prefetch_task.cancel()
-            await asyncio.to_thread(session.close)
+            await loop.run_in_executor(IO_EXECUTOR, session.close)
+            if acquire_slot:
+                PROXY_STREAM_SEMAPHORE.release()
 
     return StreamingResponse(
         gen(),
@@ -1826,10 +1888,11 @@ async def internal_range_feed(request: Request, feed_id: str):
         if inp.get("filesize"):
             hdrs["Content-Length"] = str(inp["filesize"])
         return StreamingResponse(iter(()), status_code=200, headers=hdrs)
-    return await _live_progressive_proxy_response(request, feed_id, inp, kind="video")
+    return await _live_progressive_proxy_response(request, feed_id, inp, kind="video", acquire_slot=False)
 
 
 async def _spawn_ffmpeg_pipe(video_id: str, input_specs: list, is_webm: bool, cleanup_cb=None):
+    await _acquire_stream_slot(SUBPROC_STREAM_SEMAPHORE, "ffmpeg-stream")
     cmd = ["ffmpeg", "-loglevel", "error"]
     for spec in input_specs:
         cmd.extend(spec)
@@ -1857,6 +1920,7 @@ async def _spawn_ffmpeg_pipe(video_id: str, input_specs: list, is_webm: bool, cl
         if proc.returncode is None:
             proc.kill()
         await proc.wait()
+        SUBPROC_STREAM_SEMAPHORE.release()
         raise HTTPException(status_code=502, detail=f"Live stream startup failed: {exc}")
 
     if not first_chunk:
@@ -1864,6 +1928,7 @@ async def _spawn_ffmpeg_pipe(video_id: str, input_specs: list, is_webm: bool, cl
             cleanup_cb()
         err_bytes = await proc.stderr.read()
         await proc.wait()
+        SUBPROC_STREAM_SEMAPHORE.release()
         err_txt = err_bytes.decode(errors="ignore").strip()[:200] or "Empty stream from ffmpeg"
         raise HTTPException(status_code=502, detail=err_txt)
 
@@ -1887,6 +1952,7 @@ async def _spawn_ffmpeg_pipe(video_id: str, input_specs: list, is_webm: bool, cl
                 await proc.wait()
             except Exception:
                 pass
+            SUBPROC_STREAM_SEMAPHORE.release()
 
     return StreamingResponse(
         stream_gen(),
@@ -2144,6 +2210,7 @@ async def clear_cache():
         "details": {},
         "urls": {},
         "live_streams": {},
+        "search": {},
     }
     FAILED_DOWNLOADS.clear()
 
@@ -2191,6 +2258,8 @@ async def health():
         "engine": "yt-dlp-inproc",
         "concurrency": YTDLP_CONCURRENCY,
         "zero_disk": ZERO_DISK,
+        "max_subproc_streams": MAX_SUBPROC_STREAMS,
+        "max_proxy_streams": MAX_PROXY_STREAMS,
         "js_runtimes": JS_RUNTIMES,
         "trace": LAST_YDL_TRACE[-5:],
     }
