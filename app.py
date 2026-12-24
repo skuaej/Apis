@@ -10,6 +10,7 @@ import glob
 import secrets
 import json
 from typing import Dict, Optional
+import yt_dlp
 
 app = FastAPI()
 
@@ -26,7 +27,9 @@ def log(msg):
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = os.getenv("APP_DIR", "/tmp")
 CACHE_DIR = os.getenv("CACHE_DIR", os.path.join(BASE_DIR, "cache"))
+YTDLP_CACHE_DIR = os.path.join(CACHE_DIR, "ytdlp_cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
+os.makedirs(YTDLP_CACHE_DIR, exist_ok=True)
 
 # Keep this reasonable so Render/VPS containers do not OOM under load.
 DOWNLOAD_WORKERS = asyncio.Semaphore(max(1, int(os.getenv("DOWNLOAD_WORKERS", "6"))))
@@ -53,26 +56,11 @@ TOKEN_EXPIRY = 1200  # 20 minutes
 # YT-DLP COMMON OPTIONS
 # =========================================================
 
-YTDLP_COMMON = [
-    "--force-ipv4",
-
-    "--js-runtimes",
-    JS_RUNTIMES,
-
-    "--remote-components",
-    "ejs:github",
-
-    "--no-playlist",
-
-    "--socket-timeout",
-    "15",
-
-    "--retries",
-    "3",
-
-    "--buffer-size",
-    "1M",
-]
+YTDLP_JS_RUNTIMES_MAP = {
+    rt.strip(): {}
+    for rt in JS_RUNTIMES.split(",")
+    if rt.strip()
+}
 
 
 def resolve_cookies_file() -> Optional[str]:
@@ -103,16 +91,16 @@ if _resolved_cookies:
 
 
 @contextmanager
-def ytdlp_cookie_args():
-    """Provide an isolated per-process cookies copy so concurrent yt-dlp runs cannot corrupt it."""
+def ytdlp_cookie_file():
+    """Provide an isolated per-request cookies copy so concurrent yt-dlp runs cannot corrupt it."""
     if not MASTER_COOKIES or not os.path.isfile(MASTER_COOKIES):
-        yield []
+        yield None
         return
 
     temp_cookie = os.path.join(CACHE_DIR, f"cookies_{secrets.token_hex(6)}.txt")
     try:
         shutil.copy2(MASTER_COOKIES, temp_cookie)
-        yield ["--cookies", temp_cookie]
+        yield temp_cookie
     finally:
         try:
             if os.path.exists(temp_cookie):
@@ -235,135 +223,57 @@ def format_duration(seconds):
         return "0:00"
 
 
-async def _kill_process(process):
-    """Terminate a timed-out or cancelled subprocess cleanly."""
-    if process.returncode is None:
-        try:
-            process.kill()
-        except ProcessLookupError:
-            pass
-        await process.wait()
+def _build_ydl_opts(cookie_file: Optional[str], extra_opts: Optional[dict] = None, remote_ejs: bool = False) -> dict:
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "noplaylist": True,
+        "cachedir": YTDLP_CACHE_DIR,
+        "source_address": "0.0.0.0",
+        "socket_timeout": 15,
+        "retries": 3,
+        "js_runtimes": YTDLP_JS_RUNTIMES_MAP,
+    }
+    if cookie_file:
+        opts["cookiefile"] = cookie_file
+    if remote_ejs:
+        opts["remote_components"] = ["ejs:github"]
+    if extra_opts:
+        opts.update(extra_opts)
+    return opts
 
 
-async def run_cmd_with_output(cmd, timeout: int = INFO_TIMEOUT):
-    process = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-
-    try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        await _kill_process(process)
-        return False, b"", f"Timed out after {timeout}s".encode()
-
-    return (
-        process.returncode == 0,
-        stdout,
-        stderr
-    )
+def _extract_sync(url: str, opts: dict, download: bool):
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info(url, download=download)
 
 
-async def run_cmd(cmd, timeout: int = DOWNLOAD_TIMEOUT):
-    process = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
-    )
-
-    try:
-        _, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        await _kill_process(process)
-        log(f"⏱️ Command timed out after {timeout}s")
-        return False
-
-    if stderr:
-        print(
-            stderr.decode(errors="ignore"),
-            flush=True
-        )
-
-    return process.returncode == 0
-
-
-async def _read_audio_stderr(process, started):
-    first_output = None
-    first_progress = None
-    saw_429 = False
-    error_lines = []
-
-    while True:
-        raw = await process.stderr.readline()
-        if not raw:
-            break
-
-        line = raw.decode(errors="ignore").strip()
-        if not line:
-            continue
-
-        elapsed = time.perf_counter() - started
-
-        if first_output is None:
-            first_output = elapsed
-            log(f"⏱️ Audio yt-dlp first output: {elapsed:.2f}s")
-
-        if "429" in line or "Too Many Requests" in line:
-            if not saw_429:
-                log(f"⚠️ Audio YouTube 429 at {elapsed:.2f}s")
-            saw_429 = True
-
-        if first_progress is None and re.search(r"\d+(?:\.\d+)?% of", line):
-            first_progress = elapsed
-            log(f"⚡ Audio first download progress: {elapsed:.2f}s")
-
-        if "ERROR:" in line or "WARNING:" in line:
-            error_lines.append(line)
-            if len(error_lines) > 12:
-                error_lines.pop(0)
-
-    return_code = await process.wait()
-    return return_code, first_output, first_progress, saw_429, error_lines
-
-
-async def run_audio_cmd(cmd, started, timeout: int = DOWNLOAD_TIMEOUT):
-    """Run yt-dlp and measure extraction, first progress, and total time."""
-    process = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
-    )
-
-    try:
-        return_code, first_output, first_progress, saw_429, error_lines = await asyncio.wait_for(
-            _read_audio_stderr(process, started),
-            timeout=timeout,
-        )
-    except asyncio.TimeoutError:
-        await _kill_process(process)
-        log(f"⏱️ Audio yt-dlp timed out after {timeout}s")
-        return False
-
-    total = time.perf_counter() - started
-
-    if first_output is None:
-        log(f"⏱️ Audio yt-dlp produced no output | {total:.2f}s")
-
-    if first_progress is None:
-        log(f"⚠️ Audio progress never started | total {total:.2f}s")
-
-    if error_lines:
-        for line in error_lines:
-            log(f"yt-dlp: {line}")
-
-    log(
-        f"📊 Audio stages: first_output={first_output if first_output is not None else -1:.2f}s | "
-        f"first_progress={first_progress if first_progress is not None else -1:.2f}s | "
-        f"process_total={total:.2f}s | 429={saw_429}"
-    )
-
-    return return_code == 0
+async def run_ydl(
+    url: str,
+    *,
+    download: bool = False,
+    extra_opts: Optional[dict] = None,
+    timeout: int = INFO_TIMEOUT,
+):
+    """Run yt-dlp in-process via thread pool, falling back to remote EJS only on failure."""
+    last_error = ""
+    for remote_ejs in (False, True):
+        with ytdlp_cookie_file() as cookie_file:
+            opts = _build_ydl_opts(cookie_file, extra_opts=extra_opts, remote_ejs=remote_ejs)
+            try:
+                info = await asyncio.wait_for(
+                    asyncio.to_thread(_extract_sync, url, opts, download),
+                    timeout=timeout,
+                )
+                return True, info, ""
+            except asyncio.TimeoutError:
+                return False, None, f"Timed out after {timeout}s"
+            except Exception as exc:
+                last_error = str(exc)
+                if not remote_ejs:
+                    log(f"⚠️ yt-dlp fast path failed, retrying with remote EJS: {last_error[:160]}")
+    return False, None, last_error
 
 
 def calc_speed(size_mb, seconds):
@@ -543,22 +453,15 @@ async def get_video_info(video_id: str):
     info_data = None
     last_error = ""
 
-    # Direct metadata request (proxy removed).
-    try:
-        log(f"🌐 INFO DIRECT: {video_id}")
-        with ytdlp_cookie_args() as cookie_args:
-            cmd = [
-                "yt-dlp", *YTDLP_COMMON, *cookie_args,
-                "--dump-json", "--skip-download", "--no-warnings",
-                f"https://youtu.be/{video_id}"
-            ]
-            success, stdout, stderr = await run_cmd_with_output(cmd)
-        if success and stdout:
-            info_data = json.loads(stdout.decode(errors="ignore"))
-        else:
-            last_error = stderr.decode(errors="ignore") if stderr else "Unknown error"
-    except Exception as e:
-        last_error = str(e)
+    # Direct metadata request (in-process yt-dlp).
+    log(f"🌐 INFO DIRECT: {video_id}")
+    success, info_data, last_error = await run_ydl(
+        f"https://youtu.be/{video_id}",
+        download=False,
+        timeout=INFO_TIMEOUT,
+    )
+    if not success:
+        info_data = None
 
     # -----------------------------------------------------
     # FAILED
@@ -778,21 +681,21 @@ async def download_audio(video_id: str):
         temp = f"{CACHE_DIR}/{video_id}_temp.%(ext)s"
         cleanup_temp_files(video_id)
 
-        with ytdlp_cookie_args() as cookie_args:
-            cmd = [
-                "yt-dlp", *YTDLP_COMMON, *cookie_args,
-                "--no-part",
-                "--no-continue",
-                "--newline",
-                "--progress",
-                "--retries", "2",
-                "--fragment-retries", "2",
-                "-f", "bestaudio[ext=m4a]/bestaudio",
-                "-o", temp,
-                f"https://youtu.be/{video_id}",
-            ]
-
-            ok = await run_audio_cmd(cmd, time.perf_counter())
+        ok, _, err = await run_ydl(
+            f"https://youtu.be/{video_id}",
+            download=True,
+            extra_opts={
+                "format": "bestaudio[ext=m4a]/bestaudio",
+                "outtmpl": temp,
+                "nopart": True,
+                "continuedl": False,
+                "retries": 2,
+                "fragment_retries": 2,
+            },
+            timeout=DOWNLOAD_TIMEOUT,
+        )
+        if not ok and err:
+            log(f"yt-dlp audio error ({video_id}): {err[:200]}")
         files = [
             p for p in glob.glob(f"{CACHE_DIR}/{video_id}_temp.*")
             if os.path.isfile(p) and os.path.getsize(p) > 0
@@ -901,19 +804,23 @@ async def download_video(video_id: str):
             video_id
         )
 
-        # Direct Render download (proxy removed).
-        with ytdlp_cookie_args() as cookie_args:
-            cmd = [
-                "yt-dlp", *YTDLP_COMMON, *cookie_args,
-                "--no-part", "--no-continue",
-                "--concurrent-fragments", "8",
-                "--fragment-retries", "5",
-                "-f", "bestvideo[height<=720]+bestaudio/best[height<=720]",
-                "--merge-output-format", "mp4",
-                "-o", temp,
-                f"https://youtu.be/{video_id}",
-            ]
-            ok = await run_cmd(cmd)
+        # Direct Render download (in-process yt-dlp).
+        ok, _, err = await run_ydl(
+            f"https://youtu.be/{video_id}",
+            download=True,
+            extra_opts={
+                "format": "bestvideo[height<=720]+bestaudio/best[height<=720]",
+                "merge_output_format": "mp4",
+                "outtmpl": temp,
+                "nopart": True,
+                "continuedl": False,
+                "concurrent_fragment_downloads": 8,
+                "fragment_retries": 5,
+            },
+            timeout=DOWNLOAD_TIMEOUT,
+        )
+        if not ok and err:
+            log(f"yt-dlp video error ({video_id}): {err[:200]}")
         files = glob.glob(f"{CACHE_DIR}/{video_id}_temp*")
         valid_files = [
             f for f in files
@@ -947,6 +854,26 @@ async def download_video(video_id: str):
     )
 
     return None
+
+
+async def _acquire_and_download(video_id: str, media_type: str):
+    """Ensure only one download runs per (video_id, media_type) at a time."""
+    if len(ACTIVE_DOWNLOADS) > 500:
+        for k in [k for k, v in ACTIVE_DOWNLOADS.items() if not v.locked()]:
+            ACTIVE_DOWNLOADS.pop(k, None)
+
+    lock = ACTIVE_DOWNLOADS.setdefault(f"{video_id}:{media_type}", asyncio.Lock())
+    async with lock:
+        if media_type == "audio":
+            return await download_audio(video_id)
+        return await download_video(video_id)
+
+
+async def _prewarm_download(video_id: str, media_type: str):
+    try:
+        await _acquire_and_download(video_id, media_type)
+    except Exception:
+        pass
 
 
 # =========================================================
@@ -1000,6 +927,9 @@ async def download(
         "type": type,
         "time": time.time()
     }
+
+    # Start downloading immediately so /stream gets a head start or cache hit.
+    asyncio.create_task(_prewarm_download(video_id, type))
 
     return {
         "status": "success",
@@ -1125,49 +1055,7 @@ async def stream(
     # DUPLICATE DOWNLOAD LOCK
     # -----------------------------------------------------
 
-    if len(ACTIVE_DOWNLOADS) > 500:
-        for k in [k for k, v in ACTIVE_DOWNLOADS.items() if not v.locked()]:
-            ACTIVE_DOWNLOADS.pop(k, None)
-
-    lock_key = (
-        f"{video_id}:"
-        f"{type}"
-    )
-
-    lock = ACTIVE_DOWNLOADS.setdefault(
-        lock_key,
-        asyncio.Lock()
-    )
-
-    async with lock:
-
-        if type == "audio":
-
-            path = await download_audio(
-                video_id
-            )
-
-            media_type = (
-                "audio/mp4"
-            )
-
-            filename = (
-                f"{video_id}.m4a"
-            )
-
-        else:
-
-            path = await download_video(
-                video_id
-            )
-
-            media_type = (
-                "video/mp4"
-            )
-
-            filename = (
-                f"{video_id}.mp4"
-            )
+    path = await _acquire_and_download(video_id, type)
 
     if not path:
 
@@ -1181,6 +1069,9 @@ async def stream(
         ext = os.path.splitext(path)[1].lower()
         media_type = "audio/mp4" if ext == ".m4a" else "audio/webm"
         filename = f"{video_id}{ext}"
+    else:
+        media_type = "video/mp4"
+        filename = f"{video_id}.mp4"
     return media_range_response(request, path, media_type, filename)
 
 
@@ -1241,6 +1132,7 @@ async def health():
         "status": "ok",
         "service": "ANNIEMUSIC YouTube API",
         "cookies_loaded": MASTER_COOKIES is not None and os.path.isfile(MASTER_COOKIES),
+        "engine": "yt-dlp-inproc",
     }
 
 @app.get("/")
