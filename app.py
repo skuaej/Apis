@@ -323,10 +323,7 @@ def _build_ydl_opts(
     if cookie_file:
         opts["cookiefile"] = cookie_file
     if fast_client:
-        yt_args = {"player_client": ["tv_downgraded"]}
-        if extra_opts and extra_opts.get("format"):
-            yt_args["player_skip"] = ["webpage", "initial_data"]
-        opts["extractor_args"] = {"youtube": yt_args}
+        opts["extractor_args"] = {"youtube": {"player_client": ["tv_downgraded"]}}
     if remote_ejs:
         opts["remote_components"] = ["ejs:github"]
     if extra_opts:
