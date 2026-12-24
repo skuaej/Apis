@@ -8,6 +8,7 @@ GET /info/{video_id}
 GET /info/bulk?video_ids=ID1,ID2
 GET /download?url=YOUTUBE_URL&type=audio
 GET /download?url=YOUTUBE_URL&type=video
+GET /status/{video_id}?type=audio
 GET /stream/{video_id}?type=audio&token=TOKEN
 GET /stream/{video_id}?type=video&token=TOKEN
 GET /clear_cache

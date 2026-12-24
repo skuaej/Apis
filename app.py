@@ -2,6 +2,8 @@ from contextlib import contextmanager
 from fastapi import FastAPI, HTTPException, Header, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 import asyncio
+import ctypes
+import gc
 import os
 import time
 import shutil
@@ -31,13 +33,20 @@ YTDLP_CACHE_DIR = os.path.join(CACHE_DIR, "ytdlp_cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 os.makedirs(YTDLP_CACHE_DIR, exist_ok=True)
 
-# Keep this reasonable so Render/VPS containers do not OOM under load.
-DOWNLOAD_WORKERS = asyncio.Semaphore(max(1, int(os.getenv("DOWNLOAD_WORKERS", "6"))))
-INFO_TIMEOUT = max(10, int(os.getenv("INFO_TIMEOUT", "45")))
+# Keep this reasonable so Render Starter (512MB) / VPS containers do not OOM under load.
+DOWNLOAD_WORKERS = asyncio.Semaphore(max(1, int(os.getenv("DOWNLOAD_WORKERS", "2"))))
+YTDLP_CONCURRENCY = max(1, int(os.getenv("YTDLP_CONCURRENCY", os.getenv("DOWNLOAD_WORKERS", "2"))))
+YTDLP_SEMAPHORE = asyncio.Semaphore(YTDLP_CONCURRENCY)
+INFO_TIMEOUT = max(10, int(os.getenv("INFO_TIMEOUT", "35")))
 DOWNLOAD_TIMEOUT = max(20, int(os.getenv("DOWNLOAD_TIMEOUT", "120")))
+STREAM_WAIT_TIMEOUT = max(15, int(os.getenv("STREAM_WAIT_TIMEOUT", "85")))
+MAX_CACHE_MB = max(50, int(os.getenv("MAX_CACHE_MB", "250")))
+MAX_INFO_CACHE = 200
 JS_RUNTIMES = os.getenv("YTDLP_JS_RUNTIMES", "deno")
 
 ACTIVE_DOWNLOADS: Dict[str, asyncio.Lock] = {}
+ACTIVE_INFO_LOCKS: Dict[str, asyncio.Lock] = {}
+PREWARM_TASKS: Dict[str, asyncio.Task] = {}
 
 RAM_CACHE = {
     "audio": {},
@@ -232,7 +241,7 @@ def _build_ydl_opts(cookie_file: Optional[str], extra_opts: Optional[dict] = Non
         "cachedir": YTDLP_CACHE_DIR,
         "source_address": "0.0.0.0",
         "socket_timeout": 15,
-        "retries": 3,
+        "retries": 2,
         "js_runtimes": YTDLP_JS_RUNTIMES_MAP,
     }
     if cookie_file:
@@ -244,9 +253,24 @@ def _build_ydl_opts(cookie_file: Optional[str], extra_opts: Optional[dict] = Non
     return opts
 
 
-def _extract_sync(url: str, opts: dict, download: bool):
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        return ydl.extract_info(url, download=download)
+def _release_memory():
+    """Reclaim Python and glibc heap arenas after heavy yt-dlp/deno runs."""
+    gc.collect()
+    if os.name == "posix":
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+
+def _extract_sync(url: str, extra_opts: Optional[dict], remote_ejs: bool, download: bool):
+    with ytdlp_cookie_file() as cookie_file:
+        opts = _build_ydl_opts(cookie_file, extra_opts=extra_opts, remote_ejs=remote_ejs)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.extract_info(url, download=download)
+        finally:
+            _release_memory()
 
 
 async def run_ydl(
@@ -256,14 +280,13 @@ async def run_ydl(
     extra_opts: Optional[dict] = None,
     timeout: int = INFO_TIMEOUT,
 ):
-    """Run yt-dlp in-process via thread pool, falling back to remote EJS only on failure."""
+    """Run yt-dlp under a global concurrency cap, falling back to remote EJS only on failure."""
     last_error = ""
-    for remote_ejs in (False, True):
-        with ytdlp_cookie_file() as cookie_file:
-            opts = _build_ydl_opts(cookie_file, extra_opts=extra_opts, remote_ejs=remote_ejs)
+    async with YTDLP_SEMAPHORE:
+        for remote_ejs in (False, True):
             try:
                 info = await asyncio.wait_for(
-                    asyncio.to_thread(_extract_sync, url, opts, download),
+                    asyncio.to_thread(_extract_sync, url, extra_opts, remote_ejs, download),
                     timeout=timeout,
                 )
                 return True, info, ""
@@ -284,6 +307,88 @@ def calc_speed(size_mb, seconds):
     return (
         f"{size_mb / seconds:.2f} MB/s"
     )
+
+
+def enforce_cache_limit(protect_path: Optional[str] = None):
+    """Evict oldest cached media/info files when CACHE_DIR exceeds MAX_CACHE_MB."""
+    max_bytes = MAX_CACHE_MB * 1024 * 1024
+    target_bytes = int(max_bytes * 0.8)
+    patterns = (
+        glob.glob(f"{CACHE_DIR}/*.audio.*")
+        + glob.glob(f"{CACHE_DIR}/*.mp4")
+        + glob.glob(f"{CACHE_DIR}/*.mkv")
+        + glob.glob(f"{CACHE_DIR}/*.webm")
+        + glob.glob(f"{CACHE_DIR}/*_info.json")
+    )
+    entries = []
+    total_bytes = 0
+    protect_abs = os.path.abspath(protect_path) if protect_path else None
+    now = time.time()
+
+    for path in set(patterns):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        total_bytes += st.st_size
+        if protect_abs and os.path.abspath(path) == protect_abs:
+            continue
+        # Never evict recently written/served files.
+        if now - st.st_mtime < 120:
+            continue
+        entries.append((st.st_mtime, st.st_size, path))
+
+    if total_bytes <= max_bytes:
+        return
+
+    entries.sort(key=lambda item: item[0])
+    for _, size, path in entries:
+        if total_bytes <= target_bytes:
+            break
+        try:
+            os.remove(path)
+            total_bytes -= size
+            name = os.path.basename(path)
+            vid = name.split(".")[0].replace("_info", "")
+            RAM_CACHE["audio"].pop(vid, None)
+            RAM_CACHE["video"].pop(vid, None)
+            RAM_CACHE["info"].pop(vid, None)
+        except Exception:
+            pass
+
+
+def _store_info_ram_cache(video_id: str, timestamp: float, data: dict):
+    if len(RAM_CACHE["info"]) >= MAX_INFO_CACHE and video_id not in RAM_CACHE["info"]:
+        oldest_key = min(RAM_CACHE["info"], key=lambda k: RAM_CACHE["info"][k][0])
+        RAM_CACHE["info"].pop(oldest_key, None)
+    RAM_CACHE["info"][video_id] = (timestamp, data)
+
+
+def _get_cached_media_path(video_id: str, media_type: str) -> Optional[str]:
+    if media_type == "audio":
+        cached_path = RAM_CACHE["audio"].get(video_id)
+        if cached_path and os.path.isfile(cached_path) and os.path.getsize(cached_path) > 0:
+            return cached_path
+        RAM_CACHE["audio"].pop(video_id, None)
+        files = [
+            p for p in glob.glob(f"{CACHE_DIR}/{video_id}.audio.*")
+            if os.path.isfile(p) and os.path.getsize(p) > 0
+        ]
+        if files:
+            path = max(files, key=os.path.getsize)
+            RAM_CACHE["audio"][video_id] = path
+            return path
+        return None
+
+    cached_path = RAM_CACHE["video"].get(video_id)
+    if cached_path and os.path.isfile(cached_path) and os.path.getsize(cached_path) > 0:
+        return cached_path
+    RAM_CACHE["video"].pop(video_id, None)
+    file_path = f"{CACHE_DIR}/{video_id}.mp4"
+    if os.path.isfile(file_path) and os.path.getsize(file_path) > 0:
+        RAM_CACHE["video"][video_id] = file_path
+        return file_path
+    return None
 
 
 def cleanup_temp_files(video_id):
@@ -373,273 +478,113 @@ async def get_video_info(video_id: str):
         f"📊 Info request: {video_id}"
     )
 
-    # -----------------------------------------------------
-    # RAM CACHE
-    # -----------------------------------------------------
-
     if video_id in RAM_CACHE["info"]:
-
-        cached_time, cached_data = (
-            RAM_CACHE["info"][video_id]
-        )
-
+        cached_time, cached_data = RAM_CACHE["info"][video_id]
         if time.time() - cached_time < 3600:
-
-            log(
-                f"⚡ Info from RAM cache: "
-                f"{video_id}"
-            )
-
+            log(f"⚡ Info from RAM cache: {video_id}")
             return cached_data
+        RAM_CACHE["info"].pop(video_id, None)
 
-        RAM_CACHE["info"].pop(
-            video_id,
-            None
+    if len(ACTIVE_INFO_LOCKS) > 500:
+        for k in [k for k, v in ACTIVE_INFO_LOCKS.items() if not v.locked()]:
+            ACTIVE_INFO_LOCKS.pop(k, None)
+
+    info_lock = ACTIVE_INFO_LOCKS.setdefault(video_id, asyncio.Lock())
+    async with info_lock:
+        if video_id in RAM_CACHE["info"]:
+            cached_time, cached_data = RAM_CACHE["info"][video_id]
+            if time.time() - cached_time < 3600:
+                log(f"⚡ Info from RAM cache: {video_id}")
+                return cached_data
+            RAM_CACHE["info"].pop(video_id, None)
+
+        cache_file = f"{CACHE_DIR}/{video_id}_info.json"
+        if os.path.exists(cache_file):
+            try:
+                with open(cache_file, "r") as f:
+                    cached = json.load(f)
+                timestamp = cached.get("timestamp", 0)
+                if time.time() - timestamp < 3600:
+                    data = cached.get("data", {})
+                    _store_info_ram_cache(video_id, timestamp, data)
+                    log(f"⚡ Info from file cache: {video_id}")
+                    return data
+            except Exception as e:
+                log(f"⚠️ Cache read error: {e}")
+
+        # Direct metadata request (in-process yt-dlp).
+        log(f"🌐 INFO DIRECT: {video_id}")
+        success, info_data, last_error = await run_ydl(
+            f"https://youtu.be/{video_id}",
+            download=False,
+            extra_opts={"skip_download": True},
+            timeout=INFO_TIMEOUT,
         )
+        if not success:
+            info_data = None
 
-    # -----------------------------------------------------
-    # FILE CACHE
-    # -----------------------------------------------------
+        if not info_data:
+            log(f"❌ Info fetch failed: {last_error[:300]}")
+            return {
+                "success": False,
+                "error": "Video not found or unavailable"
+            }
 
-    cache_file = (
-        f"{CACHE_DIR}/"
-        f"{video_id}_info.json"
-    )
+        duration_seconds = info_data.get("duration", 0)
+        duration_str = format_duration(duration_seconds)
+        thumbnail = info_data.get("thumbnail", "")
+        if not thumbnail:
+            thumbnails = info_data.get("thumbnails", [])
+            if thumbnails:
+                thumbnail = thumbnails[-1].get("url", "")
+        if not thumbnail:
+            thumbnail = f"https://img.youtube.com/vi/{video_id}/maxresdefault.jpg"
 
-    if os.path.exists(cache_file):
-
-        try:
-
-            with open(
-                cache_file,
-                "r"
-            ) as f:
-
-                cached = json.load(f)
-
-            timestamp = cached.get(
-                "timestamp",
-                0
-            )
-
-            if (
-                time.time() - timestamp
-                < 3600
-            ):
-
-                data = cached.get(
-                    "data",
-                    {}
-                )
-
-                RAM_CACHE["info"][video_id] = (
-                    timestamp,
-                    data
-                )
-
-                log(
-                    f"⚡ Info from file cache: "
-                    f"{video_id}"
-                )
-
-                return data
-
-        except Exception as e:
-
-            log(
-                f"⚠️ Cache read error: {e}"
-            )
-
-    info_data = None
-    last_error = ""
-
-    # Direct metadata request (in-process yt-dlp).
-    log(f"🌐 INFO DIRECT: {video_id}")
-    success, info_data, last_error = await run_ydl(
-        f"https://youtu.be/{video_id}",
-        download=False,
-        timeout=INFO_TIMEOUT,
-    )
-    if not success:
-        info_data = None
-
-    # -----------------------------------------------------
-    # FAILED
-    # -----------------------------------------------------
-
-    if not info_data:
-
-        log(
-            f"❌ Info fetch failed: "
-            f"{last_error[:300]}"
-        )
-
-        return {
-            "success": False,
-            "error": (
-                "Video not found "
-                "or unavailable"
-            )
+        result = {
+            "success": True,
+            "title": info_data.get("title", "Unknown"),
+            "duration": duration_str,
+            "duration_seconds": duration_seconds,
+            "thumbnail": thumbnail,
+            "video_id": video_id,
+            "channel": info_data.get("channel", "Unknown"),
+            "channel_id": info_data.get("channel_id", ""),
+            "views": info_data.get("view_count", 0),
+            "likes": info_data.get("like_count", 0),
+            "is_live": info_data.get("is_live", False),
+            "upload_date": info_data.get("upload_date", ""),
+            "description": (
+                info_data.get("description", "")[:500]
+                if info_data.get("description")
+                else ""
+            ),
+            "tags": (
+                info_data.get("tags", [])[:10]
+                if info_data.get("tags")
+                else []
+            ),
         }
 
-    # -----------------------------------------------------
-    # FORMAT INFO
-    # -----------------------------------------------------
+        now = time.time()
+        _store_info_ram_cache(video_id, now, result)
 
-    duration_seconds = (
-        info_data.get(
-            "duration",
-            0
-        )
-    )
-
-    duration_str = format_duration(
-        duration_seconds
-    )
-
-    thumbnail = info_data.get(
-        "thumbnail",
-        ""
-    )
-
-    if not thumbnail:
-
-        thumbnails = info_data.get(
-            "thumbnails",
-            []
-        )
-
-        if thumbnails:
-
-            thumbnail = thumbnails[-1].get(
-                "url",
-                ""
-            )
-
-    if not thumbnail:
-
-        thumbnail = (
-            "https://img.youtube.com/vi/"
-            f"{video_id}/maxresdefault.jpg"
-        )
-
-    result = {
-
-        "success": True,
-
-        "title": info_data.get(
-            "title",
-            "Unknown"
-        ),
-
-        "duration": duration_str,
-
-        "duration_seconds":
-            duration_seconds,
-
-        "thumbnail": thumbnail,
-
-        "video_id": video_id,
-
-        "channel": info_data.get(
-            "channel",
-            "Unknown"
-        ),
-
-        "channel_id": info_data.get(
-            "channel_id",
-            ""
-        ),
-
-        "views": info_data.get(
-            "view_count",
-            0
-        ),
-
-        "likes": info_data.get(
-            "like_count",
-            0
-        ),
-
-        "is_live": info_data.get(
-            "is_live",
-            False
-        ),
-
-        "upload_date": info_data.get(
-            "upload_date",
-            ""
-        ),
-
-        "description": (
-            info_data.get(
-                "description",
-                ""
-            )[:500]
-            if info_data.get(
-                "description"
-            )
-            else ""
-        ),
-
-        "tags": (
-            info_data.get(
-                "tags",
-                []
-            )[:10]
-            if info_data.get(
-                "tags"
-            )
-            else []
-        )
-    }
-
-    # -----------------------------------------------------
-    # RAM CACHE
-    # -----------------------------------------------------
-
-    now = time.time()
-
-    RAM_CACHE["info"][video_id] = (
-        now,
-        result
-    )
-
-    # -----------------------------------------------------
-    # FILE CACHE
-    # -----------------------------------------------------
-
-    try:
-
-        with open(
-            cache_file,
-            "w"
-        ) as f:
-
-            json.dump(
-                {
-                    "timestamp": now,
-                    "data": result
-                },
-                f
-            )
-
-    except Exception as e:
+        try:
+            with open(cache_file, "w") as f:
+                json.dump({"timestamp": now, "data": result}, f)
+            enforce_cache_limit(cache_file)
+        except Exception as e:
+            log(f"⚠️ Cache write error: {e}")
 
         log(
-            f"⚠️ Cache write error: {e}"
+            f"✅ Info fetched: "
+            f"{result['title'][:50]} | "
+            f"Duration: "
+            f"{duration_str} | "
+            f"Views: "
+            f"{result['views']}"
         )
 
-    log(
-        f"✅ Info fetched: "
-        f"{result['title'][:50]} | "
-        f"Duration: "
-        f"{duration_str} | "
-        f"Views: "
-        f"{result['views']}"
-    )
-
-    return result
+        return result
 
 
 # =========================================================
@@ -715,6 +660,7 @@ async def download_audio(video_id: str):
                 return None
 
             RAM_CACHE["audio"][video_id] = file_path
+            enforce_cache_limit(file_path)
             size = os.path.getsize(file_path) / (1024 * 1024)
             elapsed = max(time.time() - started, 0.001)
             log(
@@ -814,8 +760,9 @@ async def download_video(video_id: str):
                 "outtmpl": temp,
                 "nopart": True,
                 "continuedl": False,
-                "concurrent_fragment_downloads": 8,
-                "fragment_retries": 5,
+                "concurrent_fragment_downloads": 3,
+                "retries": 2,
+                "fragment_retries": 3,
             },
             timeout=DOWNLOAD_TIMEOUT,
         )
@@ -840,6 +787,7 @@ async def download_video(video_id: str):
                 return None
 
             RAM_CACHE["video"][video_id] = file_path
+            enforce_cache_limit(file_path)
             size = os.path.getsize(file_path) / 1024 / 1024
             total = time.time() - start
             log(f"✅ Video success: {size:.2f}MB | {total:.2f}s | {calc_speed(size, total)}")
@@ -871,9 +819,25 @@ async def _acquire_and_download(video_id: str, media_type: str):
 
 async def _prewarm_download(video_id: str, media_type: str):
     try:
-        await _acquire_and_download(video_id, media_type)
-    except Exception:
-        pass
+        return await _acquire_and_download(video_id, media_type)
+    except Exception as exc:
+        log(f"⚠️ Prewarm failed ({video_id}:{media_type}): {exc}")
+        return None
+
+
+def _ensure_download_task(video_id: str, media_type: str) -> asyncio.Task:
+    task_key = f"{video_id}:{media_type}"
+    existing = PREWARM_TASKS.get(task_key)
+    if existing and not existing.done():
+        return existing
+    task = asyncio.create_task(_prewarm_download(video_id, media_type))
+    PREWARM_TASKS[task_key] = task
+    task.add_done_callback(
+        lambda t, k=task_key: PREWARM_TASKS.pop(k, None)
+        if PREWARM_TASKS.get(k) is t
+        else None
+    )
+    return task
 
 
 # =========================================================
@@ -928,14 +892,51 @@ async def download(
         "time": time.time()
     }
 
-    # Start downloading immediately so /stream gets a head start or cache hit.
-    asyncio.create_task(_prewarm_download(video_id, type))
+    # Start downloading immediately unless already cached or in flight.
+    if not _get_cached_media_path(video_id, type):
+        _ensure_download_task(video_id, type)
 
     return {
         "status": "success",
         "video_id": video_id,
         "type": type,
         "token": token
+    }
+
+
+@app.get("/status/{video_id}")
+async def download_status(
+    video_id: str,
+    type: str = "audio",
+):
+    video_id = extract_video_id(video_id)
+    if not video_id or not VIDEO_ID_RE.match(video_id):
+        raise HTTPException(status_code=400, detail="Invalid YouTube video ID")
+    if type not in ("audio", "video"):
+        raise HTTPException(status_code=400, detail="Invalid type")
+
+    cached = _get_cached_media_path(video_id, type)
+    if cached:
+        return {
+            "status": "ready",
+            "video_id": video_id,
+            "type": type,
+            "size_bytes": os.path.getsize(cached),
+        }
+
+    task = PREWARM_TASKS.get(f"{video_id}:{type}")
+    lock = ACTIVE_DOWNLOADS.get(f"{video_id}:{type}")
+    if (task and not task.done()) or (lock and lock.locked()):
+        return {
+            "status": "downloading",
+            "video_id": video_id,
+            "type": type,
+        }
+
+    return {
+        "status": "idle",
+        "video_id": video_id,
+        "type": type,
     }
 
 
@@ -985,15 +986,18 @@ def media_range_response(request: Request, path: str, media_type: str, filename:
     headers["Content-Length"] = str(content_length)
 
     async def file_iterator():
-        with open(path, "rb") as media_file:
-            media_file.seek(start)
+        media_file = await asyncio.to_thread(open, path, "rb")
+        try:
+            await asyncio.to_thread(media_file.seek, start)
             remaining = content_length
             while remaining > 0:
-                chunk = media_file.read(min(1024 * 1024, remaining))
+                chunk = await asyncio.to_thread(media_file.read, min(262144, remaining))
                 if not chunk:
                     break
                 remaining -= len(chunk)
                 yield chunk
+        finally:
+            await asyncio.to_thread(media_file.close)
 
     return StreamingResponse(
         file_iterator(),
@@ -1052,10 +1056,20 @@ async def stream(
         )
 
     # -----------------------------------------------------
-    # DUPLICATE DOWNLOAD LOCK
+    # DUPLICATE DOWNLOAD LOCK + PROXY TIMEOUT GUARD
     # -----------------------------------------------------
 
-    path = await _acquire_and_download(video_id, type)
+    path = _get_cached_media_path(video_id, type)
+    if not path:
+        task = _ensure_download_task(video_id, type)
+        try:
+            path = await asyncio.wait_for(asyncio.shield(task), timeout=STREAM_WAIT_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise HTTPException(
+                status_code=503,
+                detail="Download still in progress, retry shortly",
+                headers={"Retry-After": "5"},
+            )
 
     if not path:
 

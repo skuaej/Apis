@@ -431,49 +431,66 @@
 
         logs.push(`Token OK in ${tToken}s (video_id=${dlData.video_id})`);
         const streamUrl = `/stream/${encodeURIComponent(dlData.video_id)}?type=${encodeURIComponent(mediaType)}&token=${encodeURIComponent(dlData.token)}`;
-        logs.push(`2) Fetching ${streamUrl}`);
+        const statusUrl = `/status/${encodeURIComponent(dlData.video_id)}?type=${encodeURIComponent(mediaType)}`;
+        logs.push(`2) Waiting for server preparation (${statusUrl})`);
         writeLog(logs);
-        document.getElementById("statusText").textContent = `Downloading & preparing ${mediaType}...`;
+        document.getElementById("statusText").textContent = `Preparing ${mediaType} on server...`;
 
-        const t1 = performance.now();
-        const stRes = await fetch(streamUrl);
-        if (!stRes.ok) {
-          const errText = await stRes.text();
-          const tFail = ((performance.now() - t1) / 1000).toFixed(2);
-          logs.push(`Stream failed: HTTP ${stRes.status} in ${tFail}s`);
-          logs.push(errText);
-          writeLog(logs);
-          stopTimer(`Stream failed (HTTP ${stRes.status})`);
-          return;
+        // Poll /status briefly so long downloads never hit edge 502/504 timeouts.
+        const maxWaitMs = 150000;
+        let readyInfo = null;
+        while (performance.now() - t0 < maxWaitMs) {
+          const stCheck = await fetch(statusUrl);
+          if (stCheck.ok) {
+            readyInfo = await stCheck.json();
+            if (readyInfo.status === "ready") break;
+            if (readyInfo.status === "idle") break;
+          }
+          await new Promise(r => setTimeout(r, 1500));
         }
 
-        const blob = await stRes.blob();
-        const tStream = ((performance.now() - t1) / 1000).toFixed(2);
-        const total = ((performance.now() - t0) / 1000).toFixed(2);
-        const mb = (blob.size / (1024 * 1024)).toFixed(2);
-        const objUrl = URL.createObjectURL(blob);
-
-        logs.push(`Stream OK: HTTP ${stRes.status} | ${blob.type || mediaType} | ${mb} MB in ${tStream}s`);
-        logs.push(`Total end-to-end: ${total}s`);
+        const t1 = performance.now();
+        logs.push(`3) Streaming ${streamUrl}`);
         writeLog(logs);
+
+        if (readyInfo && readyInfo.size_bytes) {
+          const mb = (readyInfo.size_bytes / (1024 * 1024)).toFixed(2);
+          logs.push(`Ready: ${mb} MB in ${((t1 - t0) / 1000).toFixed(2)}s`);
+        }
 
         const host = document.getElementById("playerHost");
         host.innerHTML = "";
         const el = document.createElement(mediaType === "video" ? "video" : "audio");
         el.controls = true;
         el.autoplay = true;
-        el.src = objUrl;
+        el.preload = "auto";
+        el.src = streamUrl;
+        el.onerror = async () => {
+          try {
+            const probe = await fetch(streamUrl, { headers: { Range: "bytes=0-1023" } });
+            const msg = probe.ok ? `HTTP ${probe.status}` : await probe.text();
+            logs.push(`Stream error: HTTP ${probe.status} ${msg}`);
+          } catch (err) {
+            logs.push(`Stream error: ${err.message}`);
+          }
+          writeLog(logs);
+          stopTimer("Stream failed");
+        };
         host.appendChild(el);
 
-        const ext = (blob.type || "").includes("webm") ? "webm" : (mediaType === "video" ? "mp4" : "m4a");
         const openLink = document.getElementById("openStreamLink");
         openLink.href = streamUrl;
         const saveLink = document.getElementById("downloadFileLink");
-        saveLink.href = objUrl;
-        saveLink.download = `${dlData.video_id}.${ext}`;
+        saveLink.href = streamUrl;
+        saveLink.download = `${dlData.video_id}.${mediaType === "video" ? "mp4" : "m4a"}`;
 
         document.getElementById("playerCard").classList.remove("hidden");
-        stopTimer(`Ready in ${total}s (${mb} MB)`);
+        const total = ((performance.now() - t0) / 1000).toFixed(2);
+        const sizeLabel = readyInfo && readyInfo.size_bytes
+          ? ` (${(readyInfo.size_bytes / (1024 * 1024)).toFixed(2)} MB)`
+          : "";
+        writeLog(logs);
+        stopTimer(`Ready in ${total}s${sizeLabel}`);
       } catch (e) {
         logs.push("Error: " + e.message);
         writeLog(logs);

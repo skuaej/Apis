@@ -6,6 +6,12 @@ services:
     healthCheckPath: /health
     envVars:
       - key: DOWNLOAD_WORKERS
-        value: "6"
+        value: "2"
+      - key: YTDLP_CONCURRENCY
+        value: "2"
+      - key: STREAM_WAIT_TIMEOUT
+        value: "85"
+      - key: MAX_CACHE_MB
+        value: "250"
       # Optional: set COOKIES_FILE=/etc/secrets/cookies.txt
       # and upload cookies.txt as a Render secret file.
