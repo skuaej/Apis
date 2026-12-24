@@ -19,9 +19,11 @@ services:
         value: "1"
       - key: VIDEO_ZERO_DISK
         value: "1"
-      - key: MAX_SUBPROC_STREAMS
-        value: "1"
+      - key: MAX_FFMPEG_STREAMS
+        value: "3"
+      - key: MAX_YTDLP_PIPE_STREAMS
+        value: "2"
       - key: MAX_PROXY_STREAMS
-        value: "6"
+        value: "16"
       # Optional: set COOKIES_FILE=/etc/secrets/cookies.txt
       # and upload cookies.txt as a Render secret file.

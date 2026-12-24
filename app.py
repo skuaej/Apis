@@ -76,11 +76,15 @@ DOWNLOAD_WORKERS = asyncio.Semaphore(max(1, int(os.getenv("DOWNLOAD_WORKERS", "1
 YTDLP_CONCURRENCY = max(1, int(os.getenv("YTDLP_CONCURRENCY", os.getenv("DOWNLOAD_WORKERS", "1"))))
 YTDLP_SEMAPHORE = asyncio.Semaphore(YTDLP_CONCURRENCY)
 SEARCH_SEMAPHORE = asyncio.Semaphore(max(1, int(os.getenv("SEARCH_CONCURRENCY", "2"))))
-MAX_SUBPROC_STREAMS = max(1, int(os.getenv("MAX_SUBPROC_STREAMS", "1")))
-MAX_PROXY_STREAMS = max(1, int(os.getenv("MAX_PROXY_STREAMS", "6")))
-SUBPROC_STREAM_SEMAPHORE = asyncio.Semaphore(MAX_SUBPROC_STREAMS)
+MAX_FFMPEG_STREAMS = max(1, int(os.getenv("MAX_FFMPEG_STREAMS", "3")))
+MAX_YTDLP_PIPE_STREAMS = max(1, int(os.getenv("MAX_YTDLP_PIPE_STREAMS", "2")))
+MAX_SUBPROC_STREAMS = MAX_FFMPEG_STREAMS
+MAX_PROXY_STREAMS = max(12, int(os.getenv("MAX_PROXY_STREAMS", "16")))
+FFMPEG_STREAM_SEMAPHORE = asyncio.Semaphore(MAX_FFMPEG_STREAMS)
+YTDLP_PIPE_SEMAPHORE = asyncio.Semaphore(MAX_YTDLP_PIPE_STREAMS)
 PROXY_STREAM_SEMAPHORE = asyncio.Semaphore(MAX_PROXY_STREAMS)
-IO_EXECUTOR = ThreadPoolExecutor(max_workers=max(8, MAX_PROXY_STREAMS + MAX_SUBPROC_STREAMS * 3))
+ACTIVE_STREAM_SLOTS = {"proxy": 0, "ffmpeg": 0, "ytdlp_pipe": 0}
+IO_EXECUTOR = ThreadPoolExecutor(max_workers=max(16, MAX_PROXY_STREAMS + MAX_FFMPEG_STREAMS * 3))
 INFO_TIMEOUT = max(10, int(os.getenv("INFO_TIMEOUT", "45")))
 DOWNLOAD_TIMEOUT = max(20, int(os.getenv("DOWNLOAD_TIMEOUT", "120")))
 STREAM_WAIT_TIMEOUT = max(15, int(os.getenv("STREAM_WAIT_TIMEOUT", "85")))
@@ -1771,74 +1775,112 @@ def _mime_for_ext(ext: str, kind: str) -> str:
     return "video/webm" if ext in (".webm", "webm") else "video/mp4"
 
 
-async def _acquire_stream_slot(sem: asyncio.Semaphore, label: str):
+async def _acquire_stream_slot(sem: asyncio.Semaphore, label: str, slot_key: str, timeout: int = 25):
+    """Acquire a stream concurrency slot and return an idempotent synchronous release callback."""
     try:
-        await asyncio.wait_for(sem.acquire(), timeout=10)
+        await asyncio.wait_for(sem.acquire(), timeout=timeout)
     except asyncio.TimeoutError:
         raise HTTPException(
             status_code=503,
             detail=f"Server busy ({label} capacity reached), retry shortly",
             headers={"Retry-After": "5"},
         )
+    ACTIVE_STREAM_SLOTS[slot_key] = ACTIVE_STREAM_SLOTS.get(slot_key, 0) + 1
+    released = False
+
+    def _release():
+        nonlocal released
+        if not released:
+            released = True
+            ACTIVE_STREAM_SLOTS[slot_key] = max(0, ACTIVE_STREAM_SLOTS.get(slot_key, 1) - 1)
+            sem.release()
+
+    return _release
 
 
-async def _ytdlp_pipe_stream_response(video_id: str, fmt_expr: str, kind: str = "video", ext: str = "mp4"):
-    """Stream a single progressive format directly via yt-dlp stdout with zero disk usage."""
-    await _acquire_stream_slot(SUBPROC_STREAM_SEMAPHORE, "subproc-stream")
-    cookie_path = MASTER_COOKIES if (MASTER_COOKIES and os.path.isfile(MASTER_COOKIES)) else None
-    cmd = [
-        sys.executable, "-m", "yt_dlp",
-        "--quiet", "--no-warnings", "--no-playlist",
-        "--cache-dir", YTDLP_CACHE_DIR,
-        "--extractor-args", "youtube:player_client=tv_downgraded",
-        "--js-runtimes", JS_RUNTIMES,
-        "-f", fmt_expr,
-        "-o", "-",
-        f"https://youtu.be/{video_id}",
-    ]
-    if cookie_path:
-        cmd.extend(["--cookies", cookie_path])
-
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        first_chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=30)
-    except Exception as exc:
-        if proc.returncode is None:
+def _terminate_subproc(proc):
+    """Kill an unfinished subprocess immediately and reap it asynchronously without blocking cleanup."""
+    if proc.returncode is None:
+        try:
             proc.kill()
-        await proc.wait()
-        SUBPROC_STREAM_SEMAPHORE.release()
-        raise HTTPException(status_code=502, detail=f"yt-dlp pipe timeout: {exc}")
+        except ProcessLookupError:
+            pass
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(proc.wait())
+    except Exception:
+        pass
 
-    if not first_chunk:
-        err_bytes = await proc.stderr.read()
-        await proc.wait()
-        SUBPROC_STREAM_SEMAPHORE.release()
-        err_txt = err_bytes.decode(errors="ignore").strip()[:200] or "Empty yt-dlp stream"
-        raise HTTPException(status_code=502, detail=err_txt)
+
+async def _ytdlp_pipe_stream_response(request: Request, video_id: str, fmt_expr: str, kind: str = "video", ext: str = "mp4"):
+    """Stream a single progressive format directly via yt-dlp stdout with zero disk usage."""
+    release_slot = await _acquire_stream_slot(YTDLP_PIPE_SEMAPHORE, "subproc-stream", "ytdlp_pipe")
+    proc = None
+    try:
+        cookie_path = MASTER_COOKIES if (MASTER_COOKIES and os.path.isfile(MASTER_COOKIES)) else None
+        cmd = [
+            sys.executable, "-m", "yt_dlp",
+            "--quiet", "--no-warnings", "--no-playlist",
+            "--cache-dir", YTDLP_CACHE_DIR,
+            "--extractor-args", "youtube:player_client=tv_downgraded",
+            "--js-runtimes", JS_RUNTIMES,
+            "-f", fmt_expr,
+            "-o", "-",
+            f"https://youtu.be/{video_id}",
+        ]
+        if cookie_path:
+            cmd.extend(["--cookies", cookie_path])
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            first_chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=30)
+        except Exception as exc:
+            _terminate_subproc(proc)
+            release_slot()
+            raise HTTPException(status_code=502, detail=f"yt-dlp pipe timeout: {exc}")
+
+        if not first_chunk:
+            err_bytes = await proc.stderr.read()
+            _terminate_subproc(proc)
+            release_slot()
+            err_txt = err_bytes.decode(errors="ignore").strip()[:200] or "Empty yt-dlp stream"
+            raise HTTPException(status_code=502, detail=err_txt)
+
+        if await request.is_disconnected():
+            _terminate_subproc(proc)
+            release_slot()
+            return StreamingResponse(iter(()), status_code=204)
+    except BaseException:
+        if proc is not None:
+            _terminate_subproc(proc)
+        release_slot()
+        raise
 
     async def gen():
         try:
             yield first_chunk
+            idle_ticks = 0
             while True:
-                chunk = await proc.stdout.read(262144)
+                if await request.is_disconnected():
+                    break
+                try:
+                    chunk = await asyncio.wait_for(proc.stdout.read(262144), timeout=3.0)
+                except asyncio.TimeoutError:
+                    idle_ticks += 1
+                    if idle_ticks >= 12 or proc.returncode is not None:
+                        break
+                    continue
+                idle_ticks = 0
                 if not chunk:
                     break
                 yield chunk
         finally:
-            if proc.returncode is None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-            try:
-                await proc.wait()
-            except Exception:
-                pass
-            SUBPROC_STREAM_SEMAPHORE.release()
+            release_slot()
+            _terminate_subproc(proc)
 
     ext_clean = ext.lstrip(".") or ("m4a" if kind == "audio" else "mp4")
     return StreamingResponse(
@@ -1859,82 +1901,96 @@ async def _live_progressive_proxy_response(
     kind: str = "video",
     acquire_slot: bool = True,
 ):
-    """Stream a single progressive Google URL via keep-alive 2MB Range chunks with read-ahead prefetch."""
-    if acquire_slot:
-        await _acquire_stream_slot(PROXY_STREAM_SEMAPHORE, "proxy-stream")
-
-    loop = asyncio.get_running_loop()
-    url = inp["url"]
-    base_headers = {k: v for k, v in (inp.get("headers") or {}).items() if k.lower() != "range"}
-    ext = (inp.get("ext") or ("m4a" if kind == "audio" else "mp4")).lstrip(".")
-    media_type = _mime_for_ext(ext, kind)
-    file_size = inp.get("filesize")
-
-    range_header = request.headers.get("range")
-    req_start = 0
-    req_end = (file_size - 1) if file_size else None
-    status_code = 200
-    if range_header:
-        match = re.match(r"bytes=(\d*)-(\d*)$", range_header.strip())
-        if match:
-            first, last = match.groups()
-            if first != "":
-                req_start = int(first)
-                if last != "":
-                    req_end = int(last)
-                status_code = 206
-
+    """Stream a single progressive Google URL via keep-alive 1MB Range chunks with read-ahead prefetch."""
+    release_slot = (
+        await _acquire_stream_slot(PROXY_STREAM_SEMAPHORE, "proxy-stream", "proxy")
+        if acquire_slot
+        else (lambda: None)
+    )
     session = requests.Session()
-    session.headers.update({"Accept-Encoding": "identity"})
-    if base_headers:
-        session.headers.update(base_headers)
+    try:
+        loop = asyncio.get_running_loop()
+        url = inp["url"]
+        base_headers = {k: v for k, v in (inp.get("headers") or {}).items() if k.lower() != "range"}
+        ext = (inp.get("ext") or ("m4a" if kind == "audio" else "mp4")).lstrip(".")
+        media_type = _mime_for_ext(ext, kind)
+        file_size = inp.get("filesize")
 
-    def fetch_chunk(start: int, end: int):
-        resp = session.get(url, headers={"Range": f"bytes={start}-{end}"}, timeout=20)
-        if resp.status_code >= 400:
-            code = resp.status_code
-            resp.close()
-            raise RuntimeError(f"HTTP Error {code}")
-        data = resp.content
-        cr = resp.headers.get("Content-Range", "")
-        tot = int(cr.split("/")[-1]) if "/" in cr and cr.split("/")[-1].isdigit() else None
-        return data, tot
+        range_header = request.headers.get("range")
+        req_start = 0
+        req_end = (file_size - 1) if file_size else None
+        status_code = 200
+        if range_header:
+            match = re.match(r"bytes=(\d*)-(\d*)$", range_header.strip())
+            if match:
+                first, last = match.groups()
+                if first != "":
+                    req_start = int(first)
+                    if last != "":
+                        req_end = int(last)
+                    status_code = 206
 
-    chunk_sz = 1024 * 1024
-    first_end = min(req_start + chunk_sz - 1, req_end) if req_end is not None else (req_start + chunk_sz - 1)
-    extracted_at = float(inp.get("extracted_at") or 0)
-    first_data = b""
-    total_size = None
-    for attempt in range(3):
+        session.headers.update({"Accept-Encoding": "identity"})
+        if base_headers:
+            session.headers.update(base_headers)
+
+        def fetch_chunk(start: int, end: int):
+            resp = session.get(url, headers={"Range": f"bytes={start}-{end}"}, timeout=20)
+            if resp.status_code >= 400:
+                code = resp.status_code
+                resp.close()
+                raise RuntimeError(f"HTTP Error {code}")
+            data = resp.content
+            cr = resp.headers.get("Content-Range", "")
+            tot = int(cr.split("/")[-1]) if "/" in cr and cr.split("/")[-1].isdigit() else None
+            return data, tot
+
+        chunk_sz = 1024 * 1024
+        first_end = min(req_start + chunk_sz - 1, req_end) if req_end is not None else (req_start + chunk_sz - 1)
+        extracted_at = float(inp.get("extracted_at") or 0)
+        first_data = b""
+        total_size = None
+        for attempt in range(5):
+            try:
+                first_data, total_size = await loop.run_in_executor(IO_EXECUTOR, fetch_chunk, req_start, first_end)
+                break
+            except Exception as exc:
+                if "HTTP Error 403" in str(exc) and attempt < 4:
+                    # YouTube tv_downgraded injects a pre-roll ad wait (typically 4-10s) before returning 206.
+                    elapsed = (time.time() - extracted_at) if extracted_at else (attempt * 2.0)
+                    wait_sec = max(1.2, min(4.6, 4.8 - elapsed)) if attempt == 0 else 1.8
+                    await asyncio.sleep(wait_sec)
+                    continue
+                raise HTTPException(status_code=502, detail=f"Google stream failed: {exc}")
+
+        if total_size:
+            file_size = total_size
+            if req_end is None or req_end >= file_size:
+                req_end = file_size - 1
+
+        resp_headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Disposition": f'inline; filename="{video_id}.{ext}"',
+            "Cache-Control": "no-store",
+        }
+        if file_size and req_end is not None:
+            resp_headers["Content-Length"] = str(max(0, req_end - req_start + 1))
+            if status_code == 206:
+                resp_headers["Content-Range"] = f"bytes {req_start}-{req_end}/{file_size}"
+        if acquire_slot and await request.is_disconnected():
+            try:
+                session.close()
+            except Exception:
+                pass
+            release_slot()
+            return StreamingResponse(iter(()), status_code=204)
+    except BaseException:
         try:
-            first_data, total_size = await loop.run_in_executor(IO_EXECUTOR, fetch_chunk, req_start, first_end)
-            break
-        except Exception as exc:
-            if "HTTP Error 403" in str(exc) and attempt < 2:
-                # YouTube tv_downgraded injects a ~4-5s pre-roll ad wait before googlevideo returns 206.
-                elapsed = (time.time() - extracted_at) if extracted_at else (attempt * 2.5)
-                wait_sec = max(1.2, min(4.6, 4.7 - elapsed)) if attempt == 0 else 1.8
-                await asyncio.sleep(wait_sec)
-                continue
             session.close()
-            if acquire_slot:
-                PROXY_STREAM_SEMAPHORE.release()
-            raise HTTPException(status_code=502, detail=f"Google stream failed: {exc}")
-
-    if total_size:
-        file_size = total_size
-        if req_end is None or req_end >= file_size:
-            req_end = file_size - 1
-
-    resp_headers = {
-        "Accept-Ranges": "bytes",
-        "Content-Disposition": f'inline; filename="{video_id}.{ext}"',
-        "Cache-Control": "no-store",
-    }
-    if file_size and req_end is not None:
-        resp_headers["Content-Length"] = str(max(0, req_end - req_start + 1))
-        if status_code == 206:
-            resp_headers["Content-Range"] = f"bytes {req_start}-{req_end}/{file_size}"
+        except Exception:
+            pass
+        release_slot()
+        raise
 
     async def gen():
         prefetch_task = None
@@ -1951,6 +2007,8 @@ async def _live_progressive_proxy_response(
             yield first_data
 
             while prefetch_task is not None:
+                if acquire_slot and await request.is_disconnected():
+                    break
                 data, _ = await prefetch_task
                 prefetch_task = None
                 if not data:
@@ -1963,11 +2021,13 @@ async def _live_progressive_proxy_response(
                     prefetch_task = loop.run_in_executor(IO_EXECUTOR, fetch_chunk, pos, nxt_end)
                 yield data
         finally:
+            release_slot()
             if prefetch_task is not None and not prefetch_task.done():
                 prefetch_task.cancel()
-            await loop.run_in_executor(IO_EXECUTOR, session.close)
-            if acquire_slot:
-                PROXY_STREAM_SEMAPHORE.release()
+            try:
+                loop.run_in_executor(IO_EXECUTOR, session.close)
+            except Exception:
+                pass
 
     return StreamingResponse(
         gen(),
@@ -1994,68 +2054,84 @@ async def internal_range_feed(request: Request, feed_id: str):
     return await _live_progressive_proxy_response(request, feed_id, inp, kind="video", acquire_slot=False)
 
 
-async def _spawn_ffmpeg_pipe(video_id: str, input_specs: list, is_webm: bool, cleanup_cb=None):
-    await _acquire_stream_slot(SUBPROC_STREAM_SEMAPHORE, "ffmpeg-stream")
-    cmd = ["ffmpeg", "-loglevel", "error"]
-    for spec in input_specs:
-        cmd.extend(spec)
-
-    if is_webm:
-        cmd.extend(["-c", "copy", "-f", "webm", "pipe:1"])
-        media_type = "video/webm"
-        ext = ".webm"
-    else:
-        cmd.extend(["-c", "copy", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "pipe:1"])
-        media_type = "video/mp4"
-        ext = ".mp4"
-
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-
+async def _spawn_ffmpeg_pipe(request: Request, video_id: str, input_specs: list, is_webm: bool, cleanup_cb=None):
+    release_slot = await _acquire_stream_slot(FFMPEG_STREAM_SEMAPHORE, "ffmpeg-stream", "ffmpeg")
+    proc = None
     try:
-        first_chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=25)
-    except Exception as exc:
-        if cleanup_cb:
-            cleanup_cb()
-        if proc.returncode is None:
-            proc.kill()
-        await proc.wait()
-        SUBPROC_STREAM_SEMAPHORE.release()
-        raise HTTPException(status_code=502, detail=f"Live stream startup failed: {exc}")
+        cmd = ["ffmpeg", "-loglevel", "error"]
+        for spec in input_specs:
+            cmd.extend(spec)
 
-    if not first_chunk:
+        if is_webm:
+            cmd.extend(["-c", "copy", "-f", "webm", "pipe:1"])
+            media_type = "video/webm"
+            ext = ".webm"
+        else:
+            cmd.extend(["-c", "copy", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "pipe:1"])
+            media_type = "video/mp4"
+            ext = ".mp4"
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        try:
+            first_chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=25)
+        except Exception as exc:
+            if cleanup_cb:
+                cleanup_cb()
+            _terminate_subproc(proc)
+            release_slot()
+            raise HTTPException(status_code=502, detail=f"Live stream startup failed: {exc}")
+
+        if not first_chunk:
+            if cleanup_cb:
+                cleanup_cb()
+            err_bytes = await proc.stderr.read()
+            _terminate_subproc(proc)
+            release_slot()
+            err_txt = err_bytes.decode(errors="ignore").strip()[:200] or "Empty stream from ffmpeg"
+            raise HTTPException(status_code=502, detail=err_txt)
+
+        if await request.is_disconnected():
+            if cleanup_cb:
+                cleanup_cb()
+            _terminate_subproc(proc)
+            release_slot()
+            return StreamingResponse(iter(()), status_code=204)
+    except BaseException:
         if cleanup_cb:
             cleanup_cb()
-        err_bytes = await proc.stderr.read()
-        await proc.wait()
-        SUBPROC_STREAM_SEMAPHORE.release()
-        err_txt = err_bytes.decode(errors="ignore").strip()[:200] or "Empty stream from ffmpeg"
-        raise HTTPException(status_code=502, detail=err_txt)
+        if proc is not None:
+            _terminate_subproc(proc)
+        release_slot()
+        raise
 
     async def stream_gen():
         try:
             yield first_chunk
+            idle_ticks = 0
             while True:
-                chunk = await proc.stdout.read(262144)
+                if await request.is_disconnected():
+                    break
+                try:
+                    chunk = await asyncio.wait_for(proc.stdout.read(262144), timeout=3.0)
+                except asyncio.TimeoutError:
+                    idle_ticks += 1
+                    if idle_ticks >= 12 or proc.returncode is not None:
+                        break
+                    continue
+                idle_ticks = 0
                 if not chunk:
                     break
                 yield chunk
         finally:
+            release_slot()
             if cleanup_cb:
                 cleanup_cb()
-            if proc.returncode is None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-            try:
-                await proc.wait()
-            except Exception:
-                pass
-            SUBPROC_STREAM_SEMAPHORE.release()
+            _terminate_subproc(proc)
 
     return StreamingResponse(
         stream_gen(),
@@ -2068,7 +2144,7 @@ async def _spawn_ffmpeg_pipe(video_id: str, input_specs: list, is_webm: bool, cl
     )
 
 
-async def _live_ffmpeg_stream_response(video_id: str, plan: dict, local_port: int = LISTEN_PORT):
+async def _live_ffmpeg_stream_response(request: Request, video_id: str, plan: dict, local_port: int = LISTEN_PORT):
     """Stream videos through ffmpeg fed by 1MB Range loopback proxies, falling back to direct ffmpeg."""
     now = time.time()
     for k in [k for k, (ts, _) in FEED_STREAMS.items() if now - ts > URL_CACHE_TTL]:
@@ -2099,11 +2175,13 @@ async def _live_ffmpeg_stream_response(video_id: str, plan: dict, local_port: in
 
     is_webm = bool(plan.get("is_webm"))
     try:
-        return await _spawn_ffmpeg_pipe(video_id, feed_specs, is_webm, cleanup_cb=_cleanup_feeds)
+        return await _spawn_ffmpeg_pipe(request, video_id, feed_specs, is_webm, cleanup_cb=_cleanup_feeds)
     except HTTPException as exc:
         _cleanup_feeds()
+        if exc.status_code == 503:
+            raise
         log(f"⚠️ Loopback Range feed failed ({video_id}), retrying direct ffmpeg: {exc.detail[:120]}")
-        return await _spawn_ffmpeg_pipe(video_id, direct_specs, is_webm)
+        return await _spawn_ffmpeg_pipe(request, video_id, direct_specs, is_webm)
 
 
 # =========================================================
@@ -2187,19 +2265,38 @@ async def stream(
                 if fmt_id
                 else "bestvideo[height<=720]+bestaudio/best[height<=720]"
             )
+        local_port = int(os.getenv("PORT") or (request.scope.get("server") or (None, LISTEN_PORT))[1] or LISTEN_PORT)
         if len(inputs) == 1 and "m3u8" not in inputs[0].get("protocol", ""):
             try:
                 return await _live_progressive_proxy_response(request, video_id, inputs[0], kind=type)
-            except HTTPException:
+            except HTTPException as exc:
+                if exc.status_code == 503:
+                    raise
+                RAM_CACHE["live_streams"].pop(f"{video_id}:{type}:{fmt_id or 'auto'}", None)
+                RAM_CACHE["urls"].pop(video_id, None)
+                log(f"⚠️ Proxy stream failed ({video_id}), refreshing URL once: {exc.detail[:120]}")
+                refreshed = await _ensure_download_task(video_id, type, fmt_id)
+                refreshed_plan = _get_live_stream_plan(video_id, type, fmt_id) if refreshed == LIVE_STREAM_SENTINEL else None
+                refreshed_inputs = (refreshed_plan or {}).get("inputs") or []
+                if len(refreshed_inputs) == 1 and "m3u8" not in refreshed_inputs[0].get("protocol", ""):
+                    try:
+                        return await _live_progressive_proxy_response(request, video_id, refreshed_inputs[0], kind=type)
+                    except HTTPException as exc2:
+                        if exc2.status_code == 503:
+                            raise
+                        log(f"⚠️ Refreshed proxy failed ({video_id}), using yt-dlp pipe: {exc2.detail[:120]}")
                 return await _ytdlp_pipe_stream_response(
+                    request,
                     video_id,
                     fmt_expr,
                     kind=type,
                     ext=inputs[0].get("ext") or ("m4a" if type == "audio" else "mp4"),
                 )
         try:
-            return await _live_ffmpeg_stream_response(video_id, plan, local_port=LISTEN_PORT)
-        except HTTPException:
+            return await _live_ffmpeg_stream_response(request, video_id, plan, local_port=local_port)
+        except HTTPException as exc:
+            if exc.status_code == 503:
+                raise
             est_bytes = plan.get("est_bytes") or 0
             if ZERO_DISK or VIDEO_ZERO_DISK or (est_bytes and est_bytes > MAX_DISK_FILE_MB * 1024 * 1024):
                 raise
@@ -2363,7 +2460,10 @@ async def health():
         "concurrency": YTDLP_CONCURRENCY,
         "zero_disk": ZERO_DISK,
         "max_subproc_streams": MAX_SUBPROC_STREAMS,
+        "max_ffmpeg_streams": MAX_FFMPEG_STREAMS,
+        "max_ytdlp_pipe_streams": MAX_YTDLP_PIPE_STREAMS,
         "max_proxy_streams": MAX_PROXY_STREAMS,
+        "active_slots": dict(ACTIVE_STREAM_SLOTS),
         "js_runtimes": JS_RUNTIMES,
         "trace": LAST_YDL_TRACE[-5:],
     }
