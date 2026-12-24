@@ -5,12 +5,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg aria2 curl ca-certificates unzip \
+    ffmpeg aria2 curl ca-certificates unzip xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl -fsSL https://deno.land/install.sh | sh
+RUN curl -fsSL https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.xz \
+    | tar -xJ -C /usr/local --strip-components=1 \
+    && curl -fsSL https://deno.land/install.sh | sh
 
-ENV PATH="/root/.deno/bin:${PATH}"
+ENV PATH="/usr/local/bin:/root/.deno/bin:${PATH}"
 
 WORKDIR /app
 

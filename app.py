@@ -12,6 +12,7 @@ import re
 import glob
 import secrets
 import json
+import urllib.request
 from typing import Dict, Optional
 import yt_dlp
 
@@ -50,13 +51,15 @@ DOWNLOAD_TIMEOUT = max(20, int(os.getenv("DOWNLOAD_TIMEOUT", "120")))
 STREAM_WAIT_TIMEOUT = max(15, int(os.getenv("STREAM_WAIT_TIMEOUT", "85")))
 MAX_CACHE_MB = max(50, int(os.getenv("MAX_CACHE_MB", "250")))
 MAX_INFO_CACHE = 200
-JS_RUNTIMES = os.getenv("YTDLP_JS_RUNTIMES", "deno")
+JS_RUNTIMES = os.getenv("YTDLP_JS_RUNTIMES", "node,deno")
+URL_CACHE_TTL = 14400  # 4 hours
 
 RAM_CACHE = {
     "audio": {},
     "video": {},
     "info": {},
     "details": {},
+    "urls": {},
 }
 
 ACTIVE_DOWNLOADS: Dict[str, asyncio.Lock] = {}
@@ -254,7 +257,12 @@ def format_duration(seconds):
         return "0:00"
 
 
-def _build_ydl_opts(cookie_file: Optional[str], extra_opts: Optional[dict] = None, remote_ejs: bool = False) -> dict:
+def _build_ydl_opts(
+    cookie_file: Optional[str],
+    extra_opts: Optional[dict] = None,
+    remote_ejs: bool = False,
+    fast_client: bool = False,
+) -> dict:
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -268,6 +276,8 @@ def _build_ydl_opts(cookie_file: Optional[str], extra_opts: Optional[dict] = Non
     }
     if cookie_file:
         opts["cookiefile"] = cookie_file
+    if fast_client:
+        opts["extractor_args"] = {"youtube": {"player_client": ["tv_downgraded"]}}
     if remote_ejs:
         opts["remote_components"] = ["ejs:github"]
     if extra_opts:
@@ -276,7 +286,7 @@ def _build_ydl_opts(cookie_file: Optional[str], extra_opts: Optional[dict] = Non
 
 
 def _release_memory():
-    """Reclaim Python and glibc heap arenas after heavy yt-dlp/deno runs."""
+    """Reclaim Python and glibc heap arenas after heavy yt-dlp/JS runs."""
     gc.collect()
     if os.name == "posix":
         try:
@@ -285,9 +295,14 @@ def _release_memory():
             pass
 
 
-def _extract_sync(url: str, extra_opts: Optional[dict], remote_ejs: bool, download: bool):
+def _extract_sync(url: str, extra_opts: Optional[dict], remote_ejs: bool, fast_client: bool, download: bool):
     with ytdlp_cookie_file() as cookie_file:
-        opts = _build_ydl_opts(cookie_file, extra_opts=extra_opts, remote_ejs=remote_ejs)
+        opts = _build_ydl_opts(
+            cookie_file,
+            extra_opts=extra_opts,
+            remote_ejs=remote_ejs,
+            fast_client=fast_client,
+        )
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 return ydl.extract_info(url, download=download)
@@ -302,13 +317,15 @@ async def run_ydl(
     extra_opts: Optional[dict] = None,
     timeout: int = INFO_TIMEOUT,
 ):
-    """Run yt-dlp in-process under a strict single-slot concurrency cap."""
+    """Run yt-dlp with single-client fast path first, falling back to full clients/EJS."""
     last_error = ""
+    skip_fast = bool(extra_opts and (extra_opts.get("extract_flat") or extra_opts.get("extractor_args")))
+    attempts = [(False, False), (False, True)] if skip_fast else [(True, False), (False, False), (False, True)]
     async with YTDLP_SEMAPHORE:
-        for remote_ejs in (False, True):
+        for fast_client, remote_ejs in attempts:
             try:
                 info = await asyncio.wait_for(
-                    asyncio.to_thread(_extract_sync, url, extra_opts, remote_ejs, download),
+                    asyncio.to_thread(_extract_sync, url, extra_opts, remote_ejs, fast_client, download),
                     timeout=timeout,
                 )
                 return True, info, ""
@@ -316,8 +333,7 @@ async def run_ydl(
                 return False, None, f"Timed out after {timeout}s"
             except Exception as exc:
                 last_error = str(exc)
-                if not remote_ejs:
-                    log(f"⚠️ yt-dlp fast path failed, retrying with remote EJS: {last_error[:160]}")
+                log(f"⚠️ yt-dlp attempt (fast={fast_client}, remote={remote_ejs}) failed: {last_error[:140]}")
     return False, None, last_error
 
 
@@ -389,6 +405,114 @@ def _store_ram_bucket(bucket: str, video_id: str, timestamp: float, data: dict):
         oldest_key = min(store, key=lambda k: store[k][0])
         store.pop(oldest_key, None)
     store[video_id] = (timestamp, data)
+
+
+def _cache_extracted_urls(video_id: str, info_data: dict):
+    """Save solved direct CDN URLs so follow-up /download calls skip yt-dlp extraction."""
+    if not info_data:
+        return
+    formats_map = {}
+    best_m4a = None
+    best_any_audio = None
+
+    for fmt in info_data.get("formats") or []:
+        fmt_id = str(fmt.get("format_id") or "").strip()
+        direct_url = fmt.get("url")
+        ext = (fmt.get("ext") or "").lower()
+        if not fmt_id or not direct_url or ext == "mhtml":
+            continue
+        vcodec = fmt.get("vcodec") or "none"
+        acodec = fmt.get("acodec") or "none"
+        # Skip HLS/DASH manifests so direct HTTP GET downloads a standalone media file.
+        proto = (fmt.get("protocol") or "").lower()
+        if "m3u8" in proto or "dash" in proto:
+            continue
+        entry = {
+            "url": direct_url,
+            "ext": ext or "m4a",
+            "http_headers": dict(fmt.get("http_headers") or {}),
+            "vcodec": vcodec,
+            "acodec": acodec,
+            "abr": float(fmt.get("abr") or fmt.get("tbr") or 0),
+        }
+        formats_map[fmt_id] = entry
+        if vcodec == "none" and acodec != "none":
+            if ext == "m4a" and (best_m4a is None or entry["abr"] > best_m4a["abr"]):
+                best_m4a = entry
+            if best_any_audio is None or entry["abr"] > best_any_audio["abr"]:
+                best_any_audio = entry
+
+    if formats_map:
+        _store_ram_bucket(
+            "urls",
+            video_id,
+            time.time(),
+            {
+                "formats": formats_map,
+                "best_audio": best_m4a or best_any_audio,
+            },
+        )
+
+
+def _download_direct_sync(url: str, headers: dict, dest_path: str):
+    """Download with 1MB Range chunks to bypass googlevideo stream pacing."""
+    chunk_sz = 1024 * 1024
+    start = 0
+    total = 0
+    with open(dest_path, "wb") as out:
+        while True:
+            end = start + chunk_sz - 1
+            req = urllib.request.Request(url)
+            for k, v in (headers or {}).items():
+                if k.lower() != "range":
+                    req.add_header(k, v)
+            req.add_header("Range", f"bytes={start}-{end}")
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = resp.read()
+                if not data:
+                    break
+                out.write(data)
+                total += len(data)
+                cr = resp.headers.get("Content-Range", "")
+                tot_len = int(cr.split("/")[-1]) if "/" in cr and cr.split("/")[-1].isdigit() else None
+                if (tot_len and total >= tot_len) or len(data) < chunk_sz:
+                    break
+                start += len(data)
+
+
+async def _try_direct_audio_download(video_id: str, format_id: Optional[str], file_prefix: str) -> Optional[str]:
+    cached = RAM_CACHE["urls"].get(video_id)
+    if not cached:
+        return None
+    ts, payload = cached
+    if time.time() - ts > URL_CACHE_TTL:
+        RAM_CACHE["urls"].pop(video_id, None)
+        return None
+
+    target = payload["formats"].get(format_id) if format_id else payload.get("best_audio")
+    if not target or target.get("vcodec") != "none":
+        return None
+
+    ext = target.get("ext") or "m4a"
+    temp_path = f"{CACHE_DIR}/{video_id}_temp_direct.{ext}"
+    final_path = f"{CACHE_DIR}/{file_prefix}.audio.{ext}"
+    try:
+        await asyncio.to_thread(_download_direct_sync, target["url"], target.get("http_headers") or {}, temp_path)
+        if os.path.isfile(temp_path) and os.path.getsize(temp_path) > 0:
+            if os.path.exists(final_path):
+                os.remove(final_path)
+            shutil.move(temp_path, final_path)
+            return final_path
+    except Exception as exc:
+        log(f"⚠️ Direct CDN audio shortcut failed, falling back to yt-dlp: {str(exc)[:120]}")
+        RAM_CACHE["urls"].pop(video_id, None)
+    finally:
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except Exception:
+                pass
+    return None
 
 
 def _store_info_ram_cache(video_id: str, timestamp: float, data: dict):
@@ -878,11 +1002,21 @@ async def download_audio(video_id: str, format_id: Optional[str] = None):
 
         started = time.time()
         log(f"🎵 Audio download request: {video_id} (format={format_id or 'auto'})")
+
+        direct_path = await _try_direct_audio_download(video_id, format_id, prefix)
+        if direct_path:
+            RAM_CACHE["audio"][cache_key] = direct_path
+            enforce_cache_limit(direct_path)
+            size = os.path.getsize(direct_path) / (1024 * 1024)
+            elapsed = max(time.time() - started, 0.001)
+            log(f"⚡ Direct CDN audio success: {size:.2f}MB | {elapsed:.2f}s | {calc_speed(size, elapsed)}")
+            return direct_path
+
         temp = f"{CACHE_DIR}/{video_id}_temp.%(ext)s"
         cleanup_temp_files(video_id)
 
         fmt_expr = f"{format_id}/bestaudio[ext=m4a]/bestaudio" if format_id else "bestaudio[ext=m4a]/bestaudio"
-        ok, _, err = await run_ydl(
+        ok, info_data, err = await run_ydl(
             f"https://youtu.be/{video_id}",
             download=True,
             extra_opts={
@@ -895,6 +1029,8 @@ async def download_audio(video_id: str, format_id: Optional[str] = None):
             },
             timeout=DOWNLOAD_TIMEOUT,
         )
+        if ok and info_data:
+            _cache_extracted_urls(video_id, info_data)
         if not ok and err:
             log(f"yt-dlp audio error ({video_id}): {err[:200]}")
         files = [
@@ -1332,6 +1468,7 @@ async def clear_cache():
         "video": {},
         "info": {},
         "details": {},
+        "urls": {},
     }
 
     # -----------------------------------------------------
@@ -1377,6 +1514,7 @@ async def health():
         "cookies_loaded": MASTER_COOKIES is not None and os.path.isfile(MASTER_COOKIES),
         "engine": "yt-dlp-inproc",
         "concurrency": YTDLP_CONCURRENCY,
+        "js_runtimes": JS_RUNTIMES,
     }
 
 @app.get("/ui", response_class=HTMLResponse)

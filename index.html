@@ -724,7 +724,7 @@
             readyInfo = await stCheck.json();
             if (readyInfo.status === "ready" || readyInfo.status === "idle") break;
           }
-          await new Promise(r => setTimeout(r, 1500));
+          await new Promise(r => setTimeout(r, 400));
         }
 
         const t1 = performance.now();
