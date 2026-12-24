@@ -722,6 +722,12 @@
           const stCheck = await fetch(statusUrl);
           if (stCheck.ok) {
             readyInfo = await stCheck.json();
+            if (readyInfo.status === "failed") {
+              logs.push(`Preparation failed: ${readyInfo.error || "Unknown error"}`);
+              writeLog(logs);
+              stopTimer(`Failed: ${readyInfo.error || "Download failed"}`);
+              return;
+            }
             if (readyInfo.status === "ready" || readyInfo.status === "idle") break;
           }
           await new Promise(r => setTimeout(r, 400));

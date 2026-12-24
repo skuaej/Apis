@@ -76,6 +76,8 @@ INFO_TIMEOUT = max(10, int(os.getenv("INFO_TIMEOUT", "45")))
 DOWNLOAD_TIMEOUT = max(20, int(os.getenv("DOWNLOAD_TIMEOUT", "120")))
 STREAM_WAIT_TIMEOUT = max(15, int(os.getenv("STREAM_WAIT_TIMEOUT", "85")))
 MAX_CACHE_MB = max(50, int(os.getenv("MAX_CACHE_MB", "250")))
+MAX_DISK_FILE_MB = max(30, int(os.getenv("MAX_DISK_FILE_MB", "120")))
+MAX_DISK_DURATION_SEC = max(120, int(os.getenv("MAX_DISK_DURATION_SEC", "1200")))
 MAX_INFO_CACHE = 200
 JS_RUNTIMES = os.getenv("YTDLP_JS_RUNTIMES", "node,deno")
 URL_CACHE_TTL = 14400  # 4 hours
@@ -86,12 +88,14 @@ RAM_CACHE = {
     "info": {},
     "details": {},
     "urls": {},
+    "live_streams": {},
 }
 
 ACTIVE_DOWNLOADS: Dict[str, asyncio.Lock] = {}
 ACTIVE_INFO_LOCKS: Dict[str, asyncio.Lock] = {}
 ACTIVE_DETAILS_LOCKS: Dict[str, asyncio.Lock] = {}
 PREWARM_TASKS: Dict[str, asyncio.Task] = {}
+FAILED_DOWNLOADS: Dict[str, tuple] = {}
 LAST_YDL_TRACE = []
 
 TOKENS = {}
@@ -594,6 +598,42 @@ def _media_cache_key(video_id: str, format_id: Optional[str] = None) -> str:
 
 def _media_file_prefix(video_id: str, format_id: Optional[str] = None) -> str:
     return f"{video_id}_fmt_{format_id}" if format_id else video_id
+
+
+LIVE_STREAM_SENTINEL = "__LIVE_STREAM__"
+
+
+def _get_live_stream_plan(video_id: str, media_type: str, format_id: Optional[str] = None) -> Optional[dict]:
+    if media_type != "video":
+        return None
+    cache_key = _media_cache_key(video_id, format_id)
+    entry = RAM_CACHE["live_streams"].get(cache_key)
+    if not entry:
+        return None
+    ts, plan = entry
+    if time.time() - ts > URL_CACHE_TTL:
+        RAM_CACHE["live_streams"].pop(cache_key, None)
+        return None
+    return plan
+
+
+def _set_failed_download(task_key: str, error_msg: str):
+    if len(FAILED_DOWNLOADS) > 200:
+        cutoff = time.time() - 600
+        for k in [k for k, (ts, _) in FAILED_DOWNLOADS.items() if ts < cutoff]:
+            FAILED_DOWNLOADS.pop(k, None)
+    FAILED_DOWNLOADS[task_key] = (time.time(), error_msg[:240])
+
+
+def _get_failed_download(task_key: str) -> Optional[str]:
+    entry = FAILED_DOWNLOADS.get(task_key)
+    if not entry:
+        return None
+    ts, msg = entry
+    if time.time() - ts > 600:
+        FAILED_DOWNLOADS.pop(task_key, None)
+        return None
+    return msg
 
 
 def _get_cached_media_path(video_id: str, media_type: str, format_id: Optional[str] = None) -> Optional[str]:
@@ -1131,6 +1171,8 @@ async def download_audio(video_id: str, format_id: Optional[str] = None):
             return file_path
 
         cleanup_temp_files(video_id)
+        err_msg = err[:200] if err else "Audio download failed"
+        _set_failed_download(f"{video_id}:audio:{format_id or 'auto'}", err_msg)
         log(f"❌ Direct audio download failed: {video_id}")
         return None
 
@@ -1146,25 +1188,75 @@ async def download_video(video_id: str, format_id: Optional[str] = None):
         log(f"⚡ Video cache hit: {size:.2f}MB")
         return cached
 
+    if _get_live_stream_plan(video_id, "video", format_id):
+        return LIVE_STREAM_SENTINEL
+
     start = time.time()
     log(f"🎬 Video download request: {video_id} (format={format_id or 'auto'})")
     cache_key = _media_cache_key(video_id, format_id)
     prefix = _media_file_prefix(video_id, format_id)
     file_path = f"{CACHE_DIR}/{prefix}.mp4"
+    task_key = f"{video_id}:video:{format_id or 'auto'}"
+    FAILED_DOWNLOADS.pop(task_key, None)
 
     async with DOWNLOAD_WORKERS:
         cached = _get_cached_media_path(video_id, "video", format_id)
         if cached:
             return cached
-
-        temp = f"{CACHE_DIR}/{video_id}_temp.%(ext)s"
-        cleanup_temp_files(video_id)
+        if _get_live_stream_plan(video_id, "video", format_id):
+            return LIVE_STREAM_SENTINEL
 
         fmt_expr = (
             f"{format_id}+bestaudio[ext=m4a]/{format_id}+bestaudio/{format_id}/best"
             if format_id
             else "bestvideo[height<=720]+bestaudio/best[height<=720]"
         )
+
+        # Probe size & duration first so huge/long videos (e.g. 1080p full movies) stream live without OOM/timeout.
+        ok_probe, probe_info, probe_err = await run_ydl(
+            f"https://youtu.be/{video_id}",
+            download=False,
+            extra_opts={"skip_download": True, "format": fmt_expr},
+            timeout=INFO_TIMEOUT,
+        )
+        if ok_probe and probe_info:
+            rf = probe_info.get("requested_formats") or [probe_info]
+            est_bytes = sum((f.get("filesize") or f.get("filesize_approx") or 0) for f in rf)
+            duration = int(probe_info.get("duration") or 0)
+            if est_bytes > MAX_DISK_FILE_MB * 1024 * 1024 or duration > MAX_DISK_DURATION_SEC:
+                inputs = [
+                    {
+                        "url": f["url"],
+                        "headers": dict(f.get("http_headers") or {}),
+                        "ext": (f.get("ext") or "mp4").lower(),
+                    }
+                    for f in rf
+                    if f.get("url")
+                ]
+                if inputs:
+                    is_webm = all(inp["ext"] == "webm" for inp in inputs)
+                    _store_ram_bucket(
+                        "live_streams",
+                        cache_key,
+                        time.time(),
+                        {
+                            "inputs": inputs,
+                            "est_bytes": est_bytes or None,
+                            "duration": duration,
+                            "is_webm": is_webm,
+                        },
+                    )
+                    log(
+                        f"📡 Live-stream mode for {video_id} "
+                        f"({est_bytes / (1024 * 1024):.1f}MB, {duration}s)"
+                    )
+                    return LIVE_STREAM_SENTINEL
+        elif not ok_probe and probe_err:
+            log(f"⚠️ Video probe failed ({video_id}): {probe_err[:160]}")
+
+        temp = f"{CACHE_DIR}/{video_id}_temp.%(ext)s"
+        cleanup_temp_files(video_id)
+
         ok, _, err = await run_ydl(
             f"https://youtu.be/{video_id}",
             download=True,
@@ -1198,6 +1290,7 @@ async def download_video(video_id: str, format_id: Optional[str] = None):
             except Exception as e:
                 log(f"❌ Video move failed: {e}")
                 cleanup_temp_files(video_id)
+                _set_failed_download(task_key, str(e))
                 return None
 
             RAM_CACHE["video"][cache_key] = file_path
@@ -1208,6 +1301,7 @@ async def download_video(video_id: str, format_id: Optional[str] = None):
             return file_path
 
         cleanup_temp_files(video_id)
+        _set_failed_download(task_key, err[:200] if err else "Video download failed")
         log(f"❌ Direct video download failed: {video_id}")
 
     log(f"❌ Video failed: {video_id}")
@@ -1308,7 +1402,8 @@ async def download(
     }
 
     # Start downloading immediately unless already cached or in flight.
-    if not _get_cached_media_path(video_id, type, fmt_id):
+    FAILED_DOWNLOADS.pop(f"{video_id}:{type}:{fmt_id or 'auto'}", None)
+    if not _get_cached_media_path(video_id, type, fmt_id) and not _get_live_stream_plan(video_id, type, fmt_id):
         _ensure_download_task(video_id, type, fmt_id)
 
     return {
@@ -1337,10 +1432,22 @@ async def download_status(
     if cached:
         return {
             "status": "ready",
+            "mode": "cached",
             "video_id": video_id,
             "type": type,
             "format_id": fmt_id,
             "size_bytes": os.path.getsize(cached),
+        }
+
+    live_plan = _get_live_stream_plan(video_id, type, fmt_id)
+    if live_plan:
+        return {
+            "status": "ready",
+            "mode": "live_stream",
+            "video_id": video_id,
+            "type": type,
+            "format_id": fmt_id,
+            "size_bytes": live_plan.get("est_bytes"),
         }
 
     task_key = f"{video_id}:{type}:{fmt_id or 'auto'}"
@@ -1352,6 +1459,16 @@ async def download_status(
             "video_id": video_id,
             "type": type,
             "format_id": fmt_id,
+        }
+
+    err_msg = _get_failed_download(task_key)
+    if err_msg:
+        return {
+            "status": "failed",
+            "video_id": video_id,
+            "type": type,
+            "format_id": fmt_id,
+            "error": err_msg,
         }
 
     return {
@@ -1429,6 +1546,76 @@ def media_range_response(request: Request, path: str, media_type: str, filename:
     )
 
 
+async def _live_ffmpeg_stream_response(video_id: str, plan: dict):
+    """Stream large/long videos by remuxing directly through ffmpeg without disk bloat."""
+    cmd = ["ffmpeg", "-loglevel", "error"]
+    for inp in plan["inputs"]:
+        cmd.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3"])
+        hdrs = "".join(f"{k}: {v}\r\n" for k, v in (inp.get("headers") or {}).items() if k.lower() != "range")
+        if hdrs:
+            cmd.extend(["-headers", hdrs])
+        cmd.extend(["-i", inp["url"]])
+
+    if plan.get("is_webm"):
+        cmd.extend(["-c", "copy", "-f", "webm", "pipe:1"])
+        media_type = "video/webm"
+        ext = ".webm"
+    else:
+        cmd.extend(["-c", "copy", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "pipe:1"])
+        media_type = "video/mp4"
+        ext = ".mp4"
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    try:
+        first_chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=25)
+    except Exception as exc:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()
+        raise HTTPException(status_code=502, detail=f"Live stream startup failed: {exc}")
+
+    if not first_chunk:
+        err_bytes = await proc.stderr.read()
+        await proc.wait()
+        err_txt = err_bytes.decode(errors="ignore").strip()[:200] or "Empty stream from ffmpeg"
+        log(f"❌ Live ffmpeg stream failed ({video_id}): {err_txt}")
+        raise HTTPException(status_code=502, detail=err_txt)
+
+    async def stream_gen():
+        try:
+            yield first_chunk
+            while True:
+                chunk = await proc.stdout.read(262144)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+
+    return StreamingResponse(
+        stream_gen(),
+        status_code=200,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'inline; filename="{video_id}{ext}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 # =========================================================
 # STREAM
 # =========================================================
@@ -1483,6 +1670,9 @@ async def stream(
     # -----------------------------------------------------
 
     path = _get_cached_media_path(video_id, type, fmt_id)
+    if not path and _get_live_stream_plan(video_id, type, fmt_id):
+        path = LIVE_STREAM_SENTINEL
+
     if not path:
         task = _ensure_download_task(video_id, type, fmt_id)
         try:
@@ -1494,11 +1684,18 @@ async def stream(
                 headers={"Retry-After": "5"},
             )
 
-    if not path:
+    if path == LIVE_STREAM_SENTINEL:
+        plan = _get_live_stream_plan(video_id, type, fmt_id)
+        if not plan:
+            raise HTTPException(status_code=404, detail="Live stream plan expired")
+        return await _live_ffmpeg_stream_response(video_id, plan)
 
+    if not path:
+        task_key = f"{video_id}:{type}:{fmt_id or 'auto'}"
+        err_msg = _get_failed_download(task_key) or "Download failed"
         raise HTTPException(
             status_code=404,
-            detail="Download failed"
+            detail=err_msg
         )
 
     # Inline disposition allows browser playback; byte ranges allow seeking.
@@ -1538,7 +1735,9 @@ async def clear_cache():
         "info": {},
         "details": {},
         "urls": {},
+        "live_streams": {},
     }
+    FAILED_DOWNLOADS.clear()
 
     # -----------------------------------------------------
     # INFO CACHE
