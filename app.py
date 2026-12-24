@@ -66,6 +66,7 @@ ACTIVE_DOWNLOADS: Dict[str, asyncio.Lock] = {}
 ACTIVE_INFO_LOCKS: Dict[str, asyncio.Lock] = {}
 ACTIVE_DETAILS_LOCKS: Dict[str, asyncio.Lock] = {}
 PREWARM_TASKS: Dict[str, asyncio.Task] = {}
+LAST_YDL_TRACE = []
 
 TOKENS = {}
 
@@ -323,16 +324,46 @@ async def run_ydl(
     attempts = [(False, False), (False, True)] if skip_fast else [(True, False), (False, False), (False, True)]
     async with YTDLP_SEMAPHORE:
         for fast_client, remote_ejs in attempts:
+            t_try = time.perf_counter()
             try:
                 info = await asyncio.wait_for(
                     asyncio.to_thread(_extract_sync, url, extra_opts, remote_ejs, fast_client, download),
                     timeout=timeout,
                 )
+                LAST_YDL_TRACE.append({
+                    "fast": fast_client,
+                    "remote": remote_ejs,
+                    "dl": download,
+                    "ok": True,
+                    "sec": round(time.perf_counter() - t_try, 2),
+                })
+                if len(LAST_YDL_TRACE) > 10:
+                    del LAST_YDL_TRACE[:-10]
                 return True, info, ""
             except asyncio.TimeoutError:
+                LAST_YDL_TRACE.append({
+                    "fast": fast_client,
+                    "remote": remote_ejs,
+                    "dl": download,
+                    "ok": False,
+                    "sec": round(time.perf_counter() - t_try, 2),
+                    "err": "timeout",
+                })
+                if len(LAST_YDL_TRACE) > 10:
+                    del LAST_YDL_TRACE[:-10]
                 return False, None, f"Timed out after {timeout}s"
             except Exception as exc:
                 last_error = str(exc)
+                LAST_YDL_TRACE.append({
+                    "fast": fast_client,
+                    "remote": remote_ejs,
+                    "dl": download,
+                    "ok": False,
+                    "sec": round(time.perf_counter() - t_try, 2),
+                    "err": last_error[:120],
+                })
+                if len(LAST_YDL_TRACE) > 10:
+                    del LAST_YDL_TRACE[:-10]
                 log(f"⚠️ yt-dlp attempt (fast={fast_client}, remote={remote_ejs}) failed: {last_error[:140]}")
     return False, None, last_error
 
@@ -1515,6 +1546,7 @@ async def health():
         "engine": "yt-dlp-inproc",
         "concurrency": YTDLP_CONCURRENCY,
         "js_runtimes": JS_RUNTIMES,
+        "trace": LAST_YDL_TRACE[-5:],
     }
 
 @app.get("/ui", response_class=HTMLResponse)
