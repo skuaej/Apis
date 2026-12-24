@@ -711,39 +711,11 @@
 
         logs.push(`Token OK in ${tToken}s (video_id=${dlData.video_id}, format=${dlData.format_id || "auto"})`);
         const streamUrl = `${base}/stream/${encodeURIComponent(dlData.video_id)}?type=${encodeURIComponent(mediaType)}&token=${encodeURIComponent(dlData.token)}`;
-        const statusUrl = `${base}/status/${encodeURIComponent(dlData.video_id)}?type=${encodeURIComponent(mediaType)}${fmtParam}`;
-        logs.push(`2) Waiting for server preparation (${statusUrl})`);
+        logs.push(`2) Streaming directly ${streamUrl}`);
         writeLog(logs);
         document.getElementById("statusText").textContent = mediaType === "video"
-          ? "Preparing zero-disk Google stream..."
-          : "Preparing audio on Render...";
-
-        const maxWaitMs = 150000;
-        let readyInfo = null;
-        while (performance.now() - t0 < maxWaitMs) {
-          const stCheck = await fetch(statusUrl);
-          if (stCheck.ok) {
-            readyInfo = await stCheck.json();
-            if (readyInfo.status === "failed") {
-              logs.push(`Preparation failed: ${readyInfo.error || "Unknown error"}`);
-              writeLog(logs);
-              stopTimer(`Failed: ${readyInfo.error || "Download failed"}`);
-              return;
-            }
-            if (readyInfo.status === "ready" || readyInfo.status === "idle") break;
-          }
-          await new Promise(r => setTimeout(r, 400));
-        }
-
-        const t1 = performance.now();
-        logs.push(`3) Streaming ${streamUrl}`);
-        writeLog(logs);
-
-        if (readyInfo && readyInfo.size_bytes) {
-          const mb = (readyInfo.size_bytes / (1024 * 1024)).toFixed(2);
-          const modeLabel = readyInfo.mode === "live_stream" ? "Zero-disk Google stream" : "Ready";
-          logs.push(`${modeLabel}: ${mb} MB in ${((t1 - t0) / 1000).toFixed(2)}s`);
-        }
+          ? "Connecting zero-disk Google stream..."
+          : "Connecting audio stream...";
 
         const host = document.getElementById("playerHost");
         host.innerHTML = "";
@@ -751,10 +723,22 @@
         el.controls = true;
         el.autoplay = true;
         el.preload = "auto";
-        el.src = streamUrl;
+        let retried = 0;
+        el.onloadeddata = () => {
+          const total = ((performance.now() - t0) / 1000).toFixed(2);
+          logs.push(`First frame/audio ready in ${total}s`);
+          writeLog(logs);
+          stopTimer(`Playing in ${total}s`);
+        };
         el.onerror = async () => {
           try {
             const probe = await fetch(streamUrl, { headers: { Range: "bytes=0-1023" } });
+            if (probe.status === 503 && retried < 6) {
+              retried += 1;
+              document.getElementById("statusText").textContent = `Server busy, retrying (${retried})...`;
+              setTimeout(() => { el.src = `${streamUrl}&_r=${retried}`; }, 4000);
+              return;
+            }
             const msg = probe.ok ? `HTTP ${probe.status}` : await probe.text();
             logs.push(`Stream error: HTTP ${probe.status} ${msg}`);
           } catch (err) {
@@ -763,6 +747,7 @@
           writeLog(logs);
           stopTimer("Stream failed");
         };
+        el.src = streamUrl;
         host.appendChild(el);
 
         const openLink = document.getElementById("openStreamLink");
@@ -772,12 +757,6 @@
         saveLink.download = `${dlData.video_id}.${mediaType === "video" ? "mp4" : "m4a"}`;
 
         document.getElementById("playerCard").classList.remove("hidden");
-        const total = ((performance.now() - t0) / 1000).toFixed(2);
-        const sizeLabel = readyInfo && readyInfo.size_bytes
-          ? ` (${(readyInfo.size_bytes / (1024 * 1024)).toFixed(2)} MB)`
-          : "";
-        writeLog(logs);
-        stopTimer(`Ready in ${total}s${sizeLabel}`);
       } catch (e) {
         logs.push("Error: " + e.message);
         writeLog(logs);
