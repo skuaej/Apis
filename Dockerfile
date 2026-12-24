@@ -17,7 +17,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-COPY app.py cookies.txt* ./
+COPY app.py index.html cookies.txt* ./
 
 RUN mkdir -p /tmp/cache
 ENV CACHE_DIR=/tmp/cache

@@ -1,6 +1,6 @@
 from contextlib import contextmanager
 from fastapi import FastAPI, HTTPException, Header, Query, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 import asyncio
 import os
 import time
@@ -1135,8 +1135,19 @@ async def health():
         "engine": "yt-dlp-inproc",
     }
 
+@app.get("/ui", response_class=HTMLResponse)
+async def ui_page():
+    index_path = os.path.join(APP_DIR, "index.html")
+    if os.path.isfile(index_path):
+        with open(index_path, "r", encoding="utf-8") as f:
+            return HTMLResponse(f.read())
+    return HTMLResponse("<h1>ANNIEMUSIC YouTube API</h1><p>UI file not found.</p>")
+
+
 @app.get("/")
-async def root():
+async def root(request: Request):
+    if "text/html" in request.headers.get("accept", ""):
+        return await ui_page()
 
     return JSONResponse({
         "Status":

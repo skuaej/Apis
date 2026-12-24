@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ANNIEMUSIC YouTube API Tester</title>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --card: #121826;
+      --card-2: #192234;
+      --border: #26324a;
+      --text: #eef2ff;
+      --muted: #94a3b8;
+      --accent: #6366f1;
+      --accent-2: #22d3ee;
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top, #162038 0%, var(--bg) 60%);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 24px 16px 48px;
+    }
+    .wrap {
+      max-width: 780px;
+      margin: 0 auto;
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.35rem;
+      letter-spacing: -0.02em;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--warn);
+    }
+    .dot.ok { background: var(--ok); }
+    .dot.err { background: var(--err); }
+    .card {
+      background: rgba(18, 24, 38, 0.92);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px;
+      margin-bottom: 16px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.3);
+    }
+    label {
+      display: block;
+      font-size: 0.85rem;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+    .input-row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    input[type="text"] {
+      flex: 1;
+      min-width: 220px;
+      background: var(--card-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 12px 14px;
+      border-radius: 10px;
+      font-size: 0.95rem;
+      outline: none;
+    }
+    input[type="text"]:focus {
+      border-color: var(--accent);
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-top: 14px;
+    }
+    .seg {
+      display: inline-flex;
+      background: var(--card-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 3px;
+    }
+    .seg button {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      padding: 8px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.85rem;
+    }
+    .seg button.active {
+      background: var(--accent);
+      color: #fff;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .btn {
+      border: 1px solid var(--border);
+      background: var(--card-2);
+      color: var(--text);
+      padding: 10px 16px;
+      border-radius: 10px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.9rem;
+      transition: transform 0.08s ease, opacity 0.15s ease;
+    }
+    .btn:active { transform: scale(0.98); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn.primary {
+      background: linear-gradient(135deg, var(--accent), #4f46e5);
+      border-color: transparent;
+      color: #fff;
+    }
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .chip {
+      font-size: 0.78rem;
+      color: var(--accent-2);
+      background: rgba(34, 211, 238, 0.08);
+      border: 1px solid rgba(34, 211, 238, 0.25);
+      padding: 4px 10px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    .status-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 0.88rem;
+    }
+    .timer {
+      font-variant-numeric: tabular-nums;
+      font-weight: 700;
+      color: var(--accent-2);
+    }
+    .meta {
+      display: flex;
+      gap: 14px;
+      align-items: flex-start;
+      flex-wrap: wrap;
+    }
+    .thumb {
+      width: 160px;
+      max-width: 100%;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      object-fit: cover;
+    }
+    .meta-info {
+      flex: 1;
+      min-width: 220px;
+    }
+    .meta-title {
+      font-weight: 700;
+      font-size: 1rem;
+      margin: 0 0 6px;
+    }
+    .meta-sub {
+      color: var(--muted);
+      font-size: 0.85rem;
+      line-height: 1.5;
+    }
+    audio, video {
+      width: 100%;
+      margin-top: 12px;
+      border-radius: 10px;
+      background: #000;
+    }
+    .stream-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 12px;
+      align-items: center;
+    }
+    .stream-links a {
+      color: var(--accent-2);
+      text-decoration: none;
+      font-size: 0.86rem;
+      font-weight: 600;
+    }
+    pre {
+      margin: 0;
+      background: #080b12;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      font-size: 0.8rem;
+      color: #cbd5e1;
+      overflow-x: auto;
+      max-height: 220px;
+    }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <h1>ANNIEMUSIC YouTube API</h1>
+      <div class="badge" id="healthBadge">
+        <span class="dot" id="healthDot"></span>
+        <span id="healthText">Checking API...</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <label for="ytUrl">YouTube URL or 11-character Video ID</label>
+      <div class="input-row">
+        <input id="ytUrl" type="text" placeholder="https://youtu.be/-3dKa-yYi4g" value="https://youtu.be/-3dKa-yYi4g?si=1sN9FDQJCNr7zr5F" />
+      </div>
+      <div class="chips">
+        <span class="chip" onclick="setSample('https://youtu.be/-3dKa-yYi4g?si=1sN9FDQJCNr7zr5F')">Sample: -3dKa-yYi4g</span>
+        <span class="chip" onclick="setSample('https://youtu.be/YgRDDyhXW_w')">Sample: YgRDDyhXW_w</span>
+        <span class="chip" onclick="setSample('https://youtu.be/9bZkp7q19f0')">Sample: 9bZkp7q19f0</span>
+      </div>
+      <div class="controls">
+        <div class="seg" role="group" aria-label="Media type">
+          <button type="button" id="btnAudio" class="active" onclick="setType('audio')">Audio</button>
+          <button type="button" id="btnVideo" onclick="setType('video')">Video (720p)</button>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn" id="infoBtn" onclick="fetchInfo()">Get Info</button>
+          <button type="button" class="btn primary" id="streamBtn" onclick="fetchStream()">Download &amp; Play</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="status-bar">
+        <span id="statusText">Ready</span>
+        <span class="timer" id="timerText">0.00s</span>
+      </div>
+    </div>
+
+    <div class="card hidden" id="infoCard">
+      <div class="meta">
+        <img id="thumbImg" class="thumb" alt="Thumbnail" />
+        <div class="meta-info">
+          <p class="meta-title" id="metaTitle"></p>
+          <div class="meta-sub" id="metaSub"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card hidden" id="playerCard">
+      <div id="playerHost"></div>
+      <div class="stream-links">
+        <a id="openStreamLink" target="_blank" rel="noopener">Open Stream URL</a>
+        <a id="downloadFileLink" download>Save File</a>
+      </div>
+    </div>
+
+    <div class="card">
+      <label>Timing &amp; Response Log</label>
+      <pre id="logBox">Waiting for action...</pre>
+    </div>
+  </div>
+
+  <script>
+    let mediaType = "audio";
+    let timerHandle = null;
+    let startedAt = 0;
+
+    function setType(t) {
+      mediaType = t;
+      document.getElementById("btnAudio").classList.toggle("active", t === "audio");
+      document.getElementById("btnVideo").classList.toggle("active", t === "video");
+    }
+
+    function setSample(url) {
+      document.getElementById("ytUrl").value = url;
+    }
+
+    function extractId(raw) {
+      raw = (raw || "").trim();
+      if (/^[a-zA-Z0-9_-]{11}$/.test(raw)) return raw;
+      const m = raw.match(/(?:v=|youtu\.be\/|shorts\/|live\/|embed\/|v\/)([a-zA-Z0-9_-]{11})/);
+      return m ? m[1] : raw;
+    }
+
+    function startTimer(msg) {
+      stopTimer();
+      startedAt = performance.now();
+      document.getElementById("statusText").textContent = msg;
+      timerHandle = setInterval(() => {
+        const s = (performance.now() - startedAt) / 1000;
+        document.getElementById("timerText").textContent = s.toFixed(2) + "s";
+      }, 80);
+    }
+
+    function stopTimer(finalMsg) {
+      if (timerHandle) {
+        clearInterval(timerHandle);
+        timerHandle = null;
+      }
+      if (startedAt) {
+        const s = (performance.now() - startedAt) / 1000;
+        document.getElementById("timerText").textContent = s.toFixed(2) + "s";
+      }
+      if (finalMsg) document.getElementById("statusText").textContent = finalMsg;
+    }
+
+    function setBusy(busy) {
+      document.getElementById("infoBtn").disabled = busy;
+      document.getElementById("streamBtn").disabled = busy;
+    }
+
+    function writeLog(lines) {
+      document.getElementById("logBox").textContent = Array.isArray(lines) ? lines.join("\n") : String(lines);
+    }
+
+    async function checkHealth() {
+      const dot = document.getElementById("healthDot");
+      const txt = document.getElementById("healthText");
+      try {
+        const res = await fetch("/health");
+        const data = await res.json();
+        dot.className = "dot " + (res.ok && data.cookies_loaded ? "ok" : "err");
+        txt.textContent = res.ok
+          ? `Online | cookies=${data.cookies_loaded ? "yes" : "no"} | ${data.engine || "yt-dlp"}`
+          : `Health HTTP ${res.status}`;
+      } catch (e) {
+        dot.className = "dot err";
+        txt.textContent = "Health check failed";
+      }
+    }
+
+    async function fetchInfo() {
+      const raw = document.getElementById("ytUrl").value;
+      const vid = extractId(raw);
+      if (!vid) return;
+
+      setBusy(true);
+      startTimer("Fetching video info...");
+      const logs = [`GET /info/${encodeURIComponent(vid)}`];
+      writeLog(logs);
+
+      try {
+        const t0 = performance.now();
+        const res = await fetch(`/info/${encodeURIComponent(vid)}`);
+        const data = await res.json();
+        const dt = ((performance.now() - t0) / 1000).toFixed(2);
+        logs.push(`HTTP ${res.status} in ${dt}s`);
+        logs.push(JSON.stringify(data, null, 2));
+        writeLog(logs);
+
+        if (data.success) {
+          document.getElementById("infoCard").classList.remove("hidden");
+          document.getElementById("thumbImg").src = data.thumbnail || "";
+          document.getElementById("metaTitle").textContent = data.title || vid;
+          document.getElementById("metaSub").textContent =
+            `Channel: ${data.channel || "Unknown"} | Duration: ${data.duration || "0:00"} | Views: ${(data.views || 0).toLocaleString()} | ID: ${data.video_id}`;
+          stopTimer(`Info loaded in ${dt}s`);
+        } else {
+          stopTimer(`Info failed: ${data.error || "Unknown error"}`);
+        }
+      } catch (e) {
+        logs.push("Error: " + e.message);
+        writeLog(logs);
+        stopTimer("Info request failed");
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    async function fetchStream() {
+      const raw = document.getElementById("ytUrl").value.trim();
+      if (!raw) return;
+
+      setBusy(true);
+      startTimer(`Requesting ${mediaType} token...`);
+      const logs = [`1) GET /download?url=...&type=${mediaType}`];
+      writeLog(logs);
+
+      try {
+        const t0 = performance.now();
+        const dlRes = await fetch(`/download?url=${encodeURIComponent(raw)}&type=${encodeURIComponent(mediaType)}`);
+        const dlData = await dlRes.json();
+        const tToken = ((performance.now() - t0) / 1000).toFixed(2);
+
+        if (!dlRes.ok || dlData.status !== "success") {
+          logs.push(`Token failed: HTTP ${dlRes.status} in ${tToken}s`);
+          logs.push(JSON.stringify(dlData, null, 2));
+          writeLog(logs);
+          stopTimer(`Error ${dlRes.status}: ${dlData.detail || "Invalid URL"}`);
+          return;
+        }
+
+        logs.push(`Token OK in ${tToken}s (video_id=${dlData.video_id})`);
+        const streamUrl = `/stream/${encodeURIComponent(dlData.video_id)}?type=${encodeURIComponent(mediaType)}&token=${encodeURIComponent(dlData.token)}`;
+        logs.push(`2) Fetching ${streamUrl}`);
+        writeLog(logs);
+        document.getElementById("statusText").textContent = `Downloading & preparing ${mediaType}...`;
+
+        const t1 = performance.now();
+        const stRes = await fetch(streamUrl);
+        if (!stRes.ok) {
+          const errText = await stRes.text();
+          const tFail = ((performance.now() - t1) / 1000).toFixed(2);
+          logs.push(`Stream failed: HTTP ${stRes.status} in ${tFail}s`);
+          logs.push(errText);
+          writeLog(logs);
+          stopTimer(`Stream failed (HTTP ${stRes.status})`);
+          return;
+        }
+
+        const blob = await stRes.blob();
+        const tStream = ((performance.now() - t1) / 1000).toFixed(2);
+        const total = ((performance.now() - t0) / 1000).toFixed(2);
+        const mb = (blob.size / (1024 * 1024)).toFixed(2);
+        const objUrl = URL.createObjectURL(blob);
+
+        logs.push(`Stream OK: HTTP ${stRes.status} | ${blob.type || mediaType} | ${mb} MB in ${tStream}s`);
+        logs.push(`Total end-to-end: ${total}s`);
+        writeLog(logs);
+
+        const host = document.getElementById("playerHost");
+        host.innerHTML = "";
+        const el = document.createElement(mediaType === "video" ? "video" : "audio");
+        el.controls = true;
+        el.autoplay = true;
+        el.src = objUrl;
+        host.appendChild(el);
+
+        const ext = (blob.type || "").includes("webm") ? "webm" : (mediaType === "video" ? "mp4" : "m4a");
+        const openLink = document.getElementById("openStreamLink");
+        openLink.href = streamUrl;
+        const saveLink = document.getElementById("downloadFileLink");
+        saveLink.href = objUrl;
+        saveLink.download = `${dlData.video_id}.${ext}`;
+
+        document.getElementById("playerCard").classList.remove("hidden");
+        stopTimer(`Ready in ${total}s (${mb} MB)`);
+      } catch (e) {
+        logs.push("Error: " + e.message);
+        writeLog(logs);
+        stopTimer("Request failed: " + e.message);
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    checkHealth();
+  </script>
+</body>
+</html>
