@@ -82,6 +82,7 @@ MAX_DISK_DURATION_SEC = max(120, int(os.getenv("MAX_DISK_DURATION_SEC", "1200"))
 VIDEO_ZERO_DISK = os.getenv("VIDEO_ZERO_DISK", "1") == "1"
 ZERO_DISK = os.getenv("ZERO_DISK", "1") == "1"
 AUDIO_ZERO_DISK = os.getenv("AUDIO_ZERO_DISK", "1" if ZERO_DISK else "0") == "1"
+LISTEN_PORT = int(os.getenv("PORT", "10000"))
 MAX_INFO_CACHE = 200
 JS_RUNTIMES = os.getenv("YTDLP_JS_RUNTIMES", "node,deno")
 URL_CACHE_TTL = 14400  # 4 hours
@@ -100,6 +101,7 @@ ACTIVE_INFO_LOCKS: Dict[str, asyncio.Lock] = {}
 ACTIVE_DETAILS_LOCKS: Dict[str, asyncio.Lock] = {}
 PREWARM_TASKS: Dict[str, asyncio.Task] = {}
 FAILED_DOWNLOADS: Dict[str, tuple] = {}
+FEED_STREAMS: Dict[str, tuple] = {}
 LAST_YDL_TRACE = []
 
 TOKENS = {}
@@ -1331,7 +1333,7 @@ async def download_video(video_id: str, format_id: Optional[str] = None):
         fmt_expr = (
             f"{format_id}+bestaudio[ext=m4a]/{format_id}+bestaudio/{format_id}/best"
             if format_id
-            else "bestvideo[height<=720]+bestaudio/best[height<=720]"
+            else "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]"
         )
 
         # Probe size & duration first so huge/long videos (e.g. 1080p full movies) stream live without OOM/timeout.
@@ -1791,17 +1793,29 @@ async def _live_progressive_proxy_response(request: Request, video_id: str, inp:
     )
 
 
-async def _live_ffmpeg_stream_response(video_id: str, plan: dict):
-    """Stream large/long videos by remuxing directly through ffmpeg without disk bloat."""
-    cmd = ["ffmpeg", "-loglevel", "error"]
-    for inp in plan["inputs"]:
-        cmd.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3"])
-        hdrs = "".join(f"{k}: {v}\r\n" for k, v in (inp.get("headers") or {}).items() if k.lower() != "range")
-        if hdrs:
-            cmd.extend(["-headers", hdrs])
-        cmd.extend(["-i", inp["url"]])
+@app.api_route("/_feed/{feed_id}", methods=["GET", "HEAD"])
+async def internal_range_feed(request: Request, feed_id: str):
+    entry = FEED_STREAMS.get(feed_id)
+    if not entry:
+        raise HTTPException(status_code=404, detail="Feed expired")
+    ts, inp = entry
+    if time.time() - ts > URL_CACHE_TTL:
+        FEED_STREAMS.pop(feed_id, None)
+        raise HTTPException(status_code=404, detail="Feed expired")
+    if request.method == "HEAD":
+        hdrs = {"Accept-Ranges": "bytes"}
+        if inp.get("filesize"):
+            hdrs["Content-Length"] = str(inp["filesize"])
+        return StreamingResponse(iter(()), status_code=200, headers=hdrs)
+    return await _live_progressive_proxy_response(request, feed_id, inp, kind="video")
 
-    if plan.get("is_webm"):
+
+async def _spawn_ffmpeg_pipe(video_id: str, input_specs: list, is_webm: bool, cleanup_cb=None):
+    cmd = ["ffmpeg", "-loglevel", "error"]
+    for spec in input_specs:
+        cmd.extend(spec)
+
+    if is_webm:
         cmd.extend(["-c", "copy", "-f", "webm", "pipe:1"])
         media_type = "video/webm"
         ext = ".webm"
@@ -1819,16 +1833,19 @@ async def _live_ffmpeg_stream_response(video_id: str, plan: dict):
     try:
         first_chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=25)
     except Exception as exc:
+        if cleanup_cb:
+            cleanup_cb()
         if proc.returncode is None:
             proc.kill()
         await proc.wait()
         raise HTTPException(status_code=502, detail=f"Live stream startup failed: {exc}")
 
     if not first_chunk:
+        if cleanup_cb:
+            cleanup_cb()
         err_bytes = await proc.stderr.read()
         await proc.wait()
         err_txt = err_bytes.decode(errors="ignore").strip()[:200] or "Empty stream from ffmpeg"
-        log(f"❌ Live ffmpeg stream failed ({video_id}): {err_txt}")
         raise HTTPException(status_code=502, detail=err_txt)
 
     async def stream_gen():
@@ -1840,6 +1857,8 @@ async def _live_ffmpeg_stream_response(video_id: str, plan: dict):
                     break
                 yield chunk
         finally:
+            if cleanup_cb:
+                cleanup_cb()
             if proc.returncode is None:
                 try:
                     proc.kill()
@@ -1859,6 +1878,44 @@ async def _live_ffmpeg_stream_response(video_id: str, plan: dict):
             "Cache-Control": "no-store",
         },
     )
+
+
+async def _live_ffmpeg_stream_response(video_id: str, plan: dict, local_port: int = LISTEN_PORT):
+    """Stream videos through ffmpeg fed by 1MB Range loopback proxies, falling back to direct ffmpeg."""
+    now = time.time()
+    for k in [k for k, (ts, _) in FEED_STREAMS.items() if now - ts > URL_CACHE_TTL]:
+        FEED_STREAMS.pop(k, None)
+
+    feed_ids = []
+    feed_specs = []
+    direct_specs = []
+    for inp in plan["inputs"]:
+        hdrs = "".join(f"{k}: {v}\r\n" for k, v in (inp.get("headers") or {}).items() if k.lower() != "range")
+        d_spec = ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3"]
+        if hdrs:
+            d_spec.extend(["-headers", hdrs])
+        d_spec.extend(["-i", inp["url"]])
+        direct_specs.append(d_spec)
+
+        if "m3u8" in inp.get("protocol", ""):
+            feed_specs.append(d_spec)
+        else:
+            fid = secrets.token_hex(12)
+            FEED_STREAMS[fid] = (now, inp)
+            feed_ids.append(fid)
+            feed_specs.append(["-i", f"http://127.0.0.1:{local_port}/_feed/{fid}"])
+
+    def _cleanup_feeds():
+        for fid in feed_ids:
+            FEED_STREAMS.pop(fid, None)
+
+    is_webm = bool(plan.get("is_webm"))
+    try:
+        return await _spawn_ffmpeg_pipe(video_id, feed_specs, is_webm, cleanup_cb=_cleanup_feeds)
+    except HTTPException as exc:
+        _cleanup_feeds()
+        log(f"⚠️ Loopback Range feed failed ({video_id}), retrying direct ffmpeg: {exc.detail[:120]}")
+        return await _spawn_ffmpeg_pipe(video_id, direct_specs, is_webm)
 
 
 # =========================================================
@@ -1953,7 +2010,7 @@ async def stream(
                     ext=inputs[0].get("ext") or ("m4a" if type == "audio" else "mp4"),
                 )
         try:
-            return await _live_ffmpeg_stream_response(video_id, plan)
+            return await _live_ffmpeg_stream_response(video_id, plan, local_port=LISTEN_PORT)
         except HTTPException:
             est_bytes = plan.get("est_bytes") or 0
             if ZERO_DISK or VIDEO_ZERO_DISK or (est_bytes and est_bytes > MAX_DISK_FILE_MB * 1024 * 1024):
