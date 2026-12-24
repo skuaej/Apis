@@ -499,9 +499,13 @@ def _cache_extracted_urls(video_id: str, info_data: dict):
     """Save solved direct CDN URLs so follow-up /download calls skip yt-dlp extraction."""
     if not info_data:
         return
+    now = time.time()
+    duration = int(info_data.get("duration") or 0)
     formats_map = {}
     best_m4a = None
     best_any_audio = None
+    best_720p_mp4 = None
+    best_720p_any = None
 
     for fmt in info_data.get("formats") or []:
         fmt_id = str(fmt.get("format_id") or "").strip()
@@ -515,13 +519,20 @@ def _cache_extracted_urls(video_id: str, info_data: dict):
         proto = (fmt.get("protocol") or "").lower()
         if "m3u8" in proto or "dash" in proto:
             continue
+        height = int(fmt.get("height") or 0)
         entry = {
+            "format_id": fmt_id,
             "url": direct_url,
-            "ext": ext or "m4a",
+            "ext": ext or ("m4a" if vcodec == "none" else "mp4"),
+            "protocol": proto,
+            "filesize": fmt.get("filesize") or fmt.get("filesize_approx") or None,
             "http_headers": dict(fmt.get("http_headers") or {}),
             "vcodec": vcodec,
             "acodec": acodec,
+            "height": height,
             "abr": float(fmt.get("abr") or fmt.get("tbr") or 0),
+            "tbr": float(fmt.get("tbr") or 0),
+            "extracted_at": now,
         }
         formats_map[fmt_id] = entry
         if vcodec == "none" and acodec != "none":
@@ -529,17 +540,76 @@ def _cache_extracted_urls(video_id: str, info_data: dict):
                 best_m4a = entry
             if best_any_audio is None or entry["abr"] > best_any_audio["abr"]:
                 best_any_audio = entry
+        elif vcodec != "none" and (height == 0 or height <= 720):
+            score = (height, entry["tbr"])
+            if ext == "mp4" and (best_720p_mp4 is None or score > (best_720p_mp4["height"], best_720p_mp4["tbr"])):
+                best_720p_mp4 = entry
+            if best_720p_any is None or score > (best_720p_any["height"], best_720p_any["tbr"]):
+                best_720p_any = entry
 
     if formats_map:
         _store_ram_bucket(
             "urls",
             video_id,
-            time.time(),
+            now,
             {
+                "duration": duration,
+                "extracted_at": now,
                 "formats": formats_map,
                 "best_audio": best_m4a or best_any_audio,
+                "best_720p_video": best_720p_mp4 or best_720p_any,
             },
         )
+
+
+def _live_plan_from_cached_urls(video_id: str, media_type: str, format_id: Optional[str]) -> Optional[dict]:
+    """Build a zero-disk live_streams plan from RAM_CACHE['urls'] without spawning yt-dlp."""
+    cached = RAM_CACHE["urls"].get(video_id)
+    if not cached:
+        return None
+    ts, payload = cached
+    if time.time() - ts > URL_CACHE_TTL:
+        RAM_CACHE["urls"].pop(video_id, None)
+        return None
+
+    formats = payload.get("formats") or {}
+    best_audio = payload.get("best_audio")
+    inputs = []
+
+    def _as_input(entry: dict) -> dict:
+        return {
+            "url": entry["url"],
+            "headers": dict(entry.get("http_headers") or {}),
+            "ext": (entry.get("ext") or ("m4a" if media_type == "audio" else "mp4")).lower(),
+            "protocol": (entry.get("protocol") or "").lower(),
+            "filesize": entry.get("filesize"),
+            "extracted_at": entry.get("extracted_at") or payload.get("extracted_at") or ts,
+        }
+
+    if media_type == "audio":
+        target = formats.get(format_id) if format_id else best_audio
+        if not target or not target.get("url"):
+            return None
+        inputs = [_as_input(target)]
+    else:
+        v_target = formats.get(format_id) if format_id else payload.get("best_720p_video")
+        if not v_target or not v_target.get("url"):
+            return None
+        if (v_target.get("acodec") or "none") != "none":
+            inputs = [_as_input(v_target)]
+        elif best_audio and best_audio.get("url"):
+            inputs = [_as_input(v_target), _as_input(best_audio)]
+        else:
+            return None
+
+    est_bytes = sum((inp.get("filesize") or 0) for inp in inputs)
+    return {
+        "inputs": inputs,
+        "est_bytes": est_bytes or None,
+        "duration": int(payload.get("duration") or 0),
+        "is_webm": all(inp["ext"] == "webm" for inp in inputs),
+        "media_type": media_type,
+    }
 
 
 def _download_direct_sync(url: str, headers: dict, dest_path: str):
@@ -963,6 +1033,7 @@ async def _resolve_video_details(video_id: str) -> dict:
         }
 
         now = time.time()
+        _cache_extracted_urls(video_id, info_data)
         _store_ram_bucket("details", video_id, now, result)
         _store_info_ram_cache(video_id, now, info_payload)
 
@@ -1106,6 +1177,7 @@ async def get_video_info(video_id: str):
         duration_str = result["duration"]
 
         now = time.time()
+        _cache_extracted_urls(video_id, info_data)
         _store_info_ram_cache(video_id, now, result)
 
         try:
@@ -1143,6 +1215,12 @@ async def download_audio(video_id: str, format_id: Optional[str] = None):
             if _get_live_stream_plan(video_id, "audio", format_id):
                 return LIVE_STREAM_SENTINEL
 
+            pre_plan = _live_plan_from_cached_urls(video_id, "audio", format_id)
+            if pre_plan:
+                _store_ram_bucket("live_streams", task_key, time.time(), pre_plan)
+                log(f"⚡ Zero-disk audio reused extracted URLs for {video_id}")
+                return LIVE_STREAM_SENTINEL
+
             fmt_expr = f"{format_id}/bestaudio[ext=m4a]/bestaudio" if format_id else "bestaudio[ext=m4a]/bestaudio"
             ok_probe, probe_info, probe_err = await run_ydl(
                 f"https://youtu.be/{video_id}",
@@ -1151,6 +1229,8 @@ async def download_audio(video_id: str, format_id: Optional[str] = None):
                 timeout=INFO_TIMEOUT,
             )
             if ok_probe and probe_info:
+                _cache_extracted_urls(video_id, probe_info)
+                extracted_at = time.time()
                 rf = probe_info.get("requested_formats") or [probe_info]
                 est_bytes = sum((f.get("filesize") or f.get("filesize_approx") or 0) for f in rf)
                 inputs = [
@@ -1160,6 +1240,7 @@ async def download_audio(video_id: str, format_id: Optional[str] = None):
                         "ext": (f.get("ext") or "m4a").lower(),
                         "protocol": (f.get("protocol") or "").lower(),
                         "filesize": f.get("filesize") or f.get("filesize_approx") or None,
+                        "extracted_at": extracted_at,
                     }
                     for f in rf
                     if f.get("url")
@@ -1168,7 +1249,7 @@ async def download_audio(video_id: str, format_id: Optional[str] = None):
                     _store_ram_bucket(
                         "live_streams",
                         task_key,
-                        time.time(),
+                        extracted_at,
                         {
                             "inputs": inputs,
                             "est_bytes": est_bytes or None,
@@ -1364,6 +1445,12 @@ async def download_video(video_id: str, format_id: Optional[str] = None):
         if _get_live_stream_plan(video_id, "video", format_id):
             return LIVE_STREAM_SENTINEL
 
+        pre_plan = _live_plan_from_cached_urls(video_id, "video", format_id)
+        if pre_plan and VIDEO_ZERO_DISK:
+            _store_ram_bucket("live_streams", task_key, time.time(), pre_plan)
+            log(f"⚡ Zero-disk video reused extracted URLs for {video_id}")
+            return LIVE_STREAM_SENTINEL
+
         fmt_expr = (
             f"{format_id}+bestaudio[ext=m4a]/{format_id}+bestaudio/{format_id}/best"
             if format_id
@@ -1378,6 +1465,8 @@ async def download_video(video_id: str, format_id: Optional[str] = None):
             timeout=INFO_TIMEOUT,
         )
         if ok_probe and probe_info:
+            _cache_extracted_urls(video_id, probe_info)
+            extracted_at = time.time()
             rf = probe_info.get("requested_formats") or [probe_info]
             est_bytes = sum((f.get("filesize") or f.get("filesize_approx") or 0) for f in rf)
             duration = int(probe_info.get("duration") or 0)
@@ -1389,6 +1478,7 @@ async def download_video(video_id: str, format_id: Optional[str] = None):
                         "ext": (f.get("ext") or "mp4").lower(),
                         "protocol": (f.get("protocol") or "").lower(),
                         "filesize": f.get("filesize") or f.get("filesize_approx") or None,
+                        "extracted_at": extracted_at,
                     }
                     for f in rf
                     if f.get("url")
@@ -1398,7 +1488,7 @@ async def download_video(video_id: str, format_id: Optional[str] = None):
                     _store_ram_bucket(
                         "live_streams",
                         task_key,
-                        time.time(),
+                        extracted_at,
                         {
                             "inputs": inputs,
                             "est_bytes": est_bytes or None,
@@ -1700,6 +1790,7 @@ async def _ytdlp_pipe_stream_response(video_id: str, fmt_expr: str, kind: str = 
         sys.executable, "-m", "yt_dlp",
         "--quiet", "--no-warnings", "--no-playlist",
         "--cache-dir", YTDLP_CACHE_DIR,
+        "--extractor-args", "youtube:player_client=tv_downgraded",
         "--js-runtimes", JS_RUNTIMES,
         "-f", fmt_expr,
         "-o", "-",
@@ -1794,6 +1885,7 @@ async def _live_progressive_proxy_response(
                 status_code = 206
 
     session = requests.Session()
+    session.headers.update({"Accept-Encoding": "identity"})
     if base_headers:
         session.headers.update(base_headers)
 
@@ -1810,13 +1902,24 @@ async def _live_progressive_proxy_response(
 
     chunk_sz = 1024 * 1024
     first_end = min(req_start + chunk_sz - 1, req_end) if req_end is not None else (req_start + chunk_sz - 1)
-    try:
-        first_data, total_size = await loop.run_in_executor(IO_EXECUTOR, fetch_chunk, req_start, first_end)
-    except Exception as exc:
-        session.close()
-        if acquire_slot:
-            PROXY_STREAM_SEMAPHORE.release()
-        raise HTTPException(status_code=502, detail=f"Google stream failed: {exc}")
+    extracted_at = float(inp.get("extracted_at") or 0)
+    first_data = b""
+    total_size = None
+    for attempt in range(3):
+        try:
+            first_data, total_size = await loop.run_in_executor(IO_EXECUTOR, fetch_chunk, req_start, first_end)
+            break
+        except Exception as exc:
+            if "HTTP Error 403" in str(exc) and attempt < 2:
+                # YouTube tv_downgraded injects a ~4-5s pre-roll ad wait before googlevideo returns 206.
+                elapsed = (time.time() - extracted_at) if extracted_at else (attempt * 2.5)
+                wait_sec = max(1.2, min(4.6, 4.7 - elapsed)) if attempt == 0 else 1.8
+                await asyncio.sleep(wait_sec)
+                continue
+            session.close()
+            if acquire_slot:
+                PROXY_STREAM_SEMAPHORE.release()
+            raise HTTPException(status_code=502, detail=f"Google stream failed: {exc}")
 
     if total_size:
         file_size = total_size
@@ -1840,7 +1943,7 @@ async def _live_progressive_proxy_response(
             can_continue = not (req_end is None and total_size is None and len(first_data) < (first_end - req_start + 1))
             if can_continue and (req_end is None or pos <= req_end):
                 nxt_end = min(pos + chunk_sz - 1, req_end) if req_end is not None else (pos + chunk_sz - 1)
-                prefetch_task = asyncio.create_task(loop.run_in_executor(IO_EXECUTOR, fetch_chunk, pos, nxt_end))
+                prefetch_task = loop.run_in_executor(IO_EXECUTOR, fetch_chunk, pos, nxt_end)
                 prefetch_expected = nxt_end - pos + 1
             else:
                 prefetch_expected = 0
@@ -1857,7 +1960,7 @@ async def _live_progressive_proxy_response(
                 if more and (req_end is None or pos <= req_end):
                     nxt_end = min(pos + chunk_sz - 1, req_end) if req_end is not None else (pos + chunk_sz - 1)
                     prefetch_expected = nxt_end - pos + 1
-                    prefetch_task = asyncio.create_task(loop.run_in_executor(IO_EXECUTOR, fetch_chunk, pos, nxt_end))
+                    prefetch_task = loop.run_in_executor(IO_EXECUTOR, fetch_chunk, pos, nxt_end)
                 yield data
         finally:
             if prefetch_task is not None and not prefetch_task.done():
@@ -2167,6 +2270,7 @@ async def direct_google_urls(
     if not ok or not info:
         raise HTTPException(status_code=404, detail=err[:200] if err else "Extraction failed")
 
+    _cache_extracted_urls(video_id, info)
     rf = info.get("requested_formats") or [info]
     streams = [
         {
