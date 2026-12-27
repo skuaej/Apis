@@ -1375,7 +1375,7 @@ def _video_format_expr(format_id: Optional[str]) -> str:
     if cap_h:
         if cap_h <= 360:
             return (
-                "best[height<=360][ext=mp4][acodec!=none]/"
+                f"best[height<={cap_h}][ext=mp4][acodec!=none]/"
                 f"bestvideo[height<={cap_h}][ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/"
                 f"bestvideo[height<={cap_h}]+bestaudio/best[height<={cap_h}]"
             )
