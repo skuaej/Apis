@@ -46,6 +46,7 @@ async def _warmup_player_cache():
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     asyncio.create_task(_warmup_player_cache())
+    asyncio.create_task(_storage_janitor_loop())
     yield
 
 
@@ -75,11 +76,11 @@ YTDLP_CACHE_DIR = os.path.join(CACHE_DIR, "ytdlp_cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 os.makedirs(YTDLP_CACHE_DIR, exist_ok=True)
 
-# Keep concurrency at 1 by default so 512MB Render containers never OOM from concurrent deno/yt-dlp runs.
-DOWNLOAD_WORKERS = asyncio.Semaphore(max(1, int(os.getenv("DOWNLOAD_WORKERS", "1"))))
-YTDLP_CONCURRENCY = max(1, int(os.getenv("YTDLP_CONCURRENCY", os.getenv("DOWNLOAD_WORKERS", "1"))))
+# Allow concurrent requests without starving 512MB Render containers.
+DOWNLOAD_WORKERS = asyncio.Semaphore(max(1, int(os.getenv("DOWNLOAD_WORKERS", "3"))))
+YTDLP_CONCURRENCY = max(1, int(os.getenv("YTDLP_CONCURRENCY", os.getenv("DOWNLOAD_WORKERS", "3"))))
 YTDLP_SEMAPHORE = asyncio.Semaphore(YTDLP_CONCURRENCY)
-SEARCH_SEMAPHORE = asyncio.Semaphore(max(1, int(os.getenv("SEARCH_CONCURRENCY", "2"))))
+SEARCH_SEMAPHORE = asyncio.Semaphore(max(1, int(os.getenv("SEARCH_CONCURRENCY", "3"))))
 MAX_FFMPEG_STREAMS = max(1, int(os.getenv("MAX_FFMPEG_STREAMS", "3")))
 MAX_YTDLP_PIPE_STREAMS = max(1, int(os.getenv("MAX_YTDLP_PIPE_STREAMS", "2")))
 MAX_SUBPROC_STREAMS = MAX_FFMPEG_STREAMS
@@ -88,13 +89,17 @@ FFMPEG_STREAM_SEMAPHORE = asyncio.Semaphore(MAX_FFMPEG_STREAMS)
 YTDLP_PIPE_SEMAPHORE = asyncio.Semaphore(MAX_YTDLP_PIPE_STREAMS)
 PROXY_STREAM_SEMAPHORE = asyncio.Semaphore(MAX_PROXY_STREAMS)
 ACTIVE_STREAM_SLOTS = {"proxy": 0, "ffmpeg": 0, "ytdlp_pipe": 0}
-IO_EXECUTOR = ThreadPoolExecutor(max_workers=max(16, MAX_PROXY_STREAMS + MAX_FFMPEG_STREAMS * 3))
+IO_EXECUTOR = ThreadPoolExecutor(max_workers=max(20, MAX_PROXY_STREAMS + MAX_FFMPEG_STREAMS * 3))
 INFO_TIMEOUT = max(10, int(os.getenv("INFO_TIMEOUT", "45")))
 DOWNLOAD_TIMEOUT = max(20, int(os.getenv("DOWNLOAD_TIMEOUT", "120")))
 STREAM_WAIT_TIMEOUT = max(15, int(os.getenv("STREAM_WAIT_TIMEOUT", "85")))
 MAX_CACHE_MB = max(50, int(os.getenv("MAX_CACHE_MB", "250")))
 MAX_DISK_FILE_MB = max(30, int(os.getenv("MAX_DISK_FILE_MB", "120")))
 MAX_DISK_DURATION_SEC = max(120, int(os.getenv("MAX_DISK_DURATION_SEC", "1200")))
+MAX_DISK_USAGE_PCT = float(os.getenv("MAX_DISK_USAGE_PCT", "78"))
+DISK_TRIM_TO_PCT = float(os.getenv("DISK_TRIM_TO_PCT", "65"))
+HIGH_LOAD_CPU = float(os.getenv("HIGH_LOAD_CPU", "1.6"))
+_STORAGE_STATS = {"auto_cleared_files": 0, "auto_cleared_mb": 0.0, "last_cleared_at": 0.0}
 VIDEO_ZERO_DISK = os.getenv("VIDEO_ZERO_DISK", "1") == "1"
 ZERO_DISK = os.getenv("ZERO_DISK", "1") == "1"
 AUDIO_ZERO_DISK = os.getenv("AUDIO_ZERO_DISK", "1" if ZERO_DISK else "0") == "1"
@@ -1048,15 +1053,116 @@ def calc_speed(size_mb, seconds):
     )
 
 
+def _safe_loadavg1() -> float:
+    try:
+        if hasattr(os, "getloadavg"):
+            return round(float(os.getloadavg()[0]), 2)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _get_load_state() -> dict:
+    """Assess server load to lower VC/stream video quality before audio cuts out."""
+    ffmpeg_n = ACTIVE_STREAM_SLOTS.get("ffmpeg", 0)
+    pipe_n = ACTIVE_STREAM_SLOTS.get("ytdlp_pipe", 0)
+    proxy_n = ACTIVE_STREAM_SLOTS.get("proxy", 0)
+    inflight_n = len(PREWARM_TASKS)
+    cpu_load = _safe_loadavg1()
+
+    if (
+        ffmpeg_n >= max(2, MAX_FFMPEG_STREAMS - 1)
+        or proxy_n >= max(10, int(MAX_PROXY_STREAMS * 0.7))
+        or inflight_n >= 4
+        or (cpu_load >= HIGH_LOAD_CPU and (ffmpeg_n + pipe_n) >= 1)
+    ):
+        level = "high"
+        auto_cap = "360p"
+    elif (ffmpeg_n >= 1 and inflight_n >= 2) or proxy_n >= max(6, int(MAX_PROXY_STREAMS * 0.45)):
+        level = "elevated"
+        auto_cap = "480p"
+    else:
+        level = "normal"
+        auto_cap = "720p"
+
+    return {
+        "level": level,
+        "auto_video_cap": auto_cap,
+        "cpu_load1": cpu_load,
+        "inflight_tasks": inflight_n,
+        "active_slots": dict(ACTIVE_STREAM_SLOTS),
+    }
+
+
+def _apply_load_video_cap(format_id: Optional[str], dl: int = 0) -> tuple[Optional[str], bool]:
+    """Step down auto/high video presets under heavy load so VC audio stays smooth."""
+    if dl:
+        return format_id, False
+    load = _get_load_state()
+    level = load["level"]
+    if level == "normal":
+        return format_id, False
+    cap_preset = load["auto_video_cap"]  # 360p (high) or 480p (elevated)
+    cap_h = _preset_height(cap_preset) or 480
+    if not format_id:
+        return cap_preset, True
+    req_h = _preset_height(format_id)
+    if req_h and req_h > cap_h:
+        return cap_preset, True
+    if format_id.isdigit() and level == "high":
+        # Prefer lightweight progressive/360p under severe load if client asked for auto/high ID.
+        return format_id, False
+    return format_id, False
+
+
+def _disk_stats_raw() -> dict:
+    try:
+        du = shutil.disk_usage(CACHE_DIR)
+        used = du.total - du.free
+        used_pct = round((used / du.total) * 100.0, 2) if du.total > 0 else 0.0
+        return {
+            "total": du.total,
+            "used": used,
+            "free": du.free,
+            "used_pct": used_pct,
+        }
+    except Exception:
+        return {"total": 0, "used": 0, "free": 0, "used_pct": 0.0}
+
+
+def get_storage_stats() -> dict:
+    du = _disk_stats_raw()
+    cache_bytes = 0
+    try:
+        for root, _dirs, files in os.walk(CACHE_DIR):
+            for fn in files:
+                try:
+                    cache_bytes += os.path.getsize(os.path.join(root, fn))
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    return {
+        "disk_used_pct": du["used_pct"],
+        "disk_free_mb": round(du["free"] / (1024 * 1024), 1),
+        "disk_total_gb": round(du["total"] / (1024 * 1024 * 1024), 2),
+        "threshold_pct": MAX_DISK_USAGE_PCT,
+        "cache_mb": round(cache_bytes / (1024 * 1024), 2),
+        "auto_cleared_files": _STORAGE_STATS["auto_cleared_files"],
+        "auto_cleared_mb": round(_STORAGE_STATS["auto_cleared_mb"], 2),
+    }
+
+
 def enforce_cache_limit(protect_path: Optional[str] = None):
-    """Evict oldest cached media/info files when CACHE_DIR exceeds MAX_CACHE_MB."""
+    """Evict oldest cached media/info files when CACHE_DIR exceeds MAX_CACHE_MB or disk >= 78%."""
     max_bytes = MAX_CACHE_MB * 1024 * 1024
-    target_bytes = int(max_bytes * 0.8)
+    target_bytes = int(max_bytes * 0.75)
     patterns = (
         glob.glob(f"{CACHE_DIR}/*.audio.*")
         + glob.glob(f"{CACHE_DIR}/*.mp4")
         + glob.glob(f"{CACHE_DIR}/*.mkv")
         + glob.glob(f"{CACHE_DIR}/*.webm")
+        + glob.glob(f"{CACHE_DIR}/*_temp*")
         + glob.glob(f"{CACHE_DIR}/*_info.json")
         + glob.glob(f"{CACHE_DIR}/*_details.json")
     )
@@ -1064,6 +1170,8 @@ def enforce_cache_limit(protect_path: Optional[str] = None):
     total_bytes = 0
     protect_abs = os.path.abspath(protect_path) if protect_path else None
     now = time.time()
+    du = _disk_stats_raw()
+    high_disk = du["used_pct"] >= MAX_DISK_USAGE_PCT
 
     for path in set(patterns):
         try:
@@ -1073,21 +1181,25 @@ def enforce_cache_limit(protect_path: Optional[str] = None):
         total_bytes += st.st_size
         if protect_abs and os.path.abspath(path) == protect_abs:
             continue
-        # Never evict recently written/served files.
-        if now - st.st_mtime < 120:
+        if not high_disk and now - st.st_mtime < 90:
             continue
         entries.append((st.st_mtime, st.st_size, path))
 
-    if total_bytes <= max_bytes:
+    if total_bytes <= max_bytes and not high_disk:
         return
 
     entries.sort(key=lambda item: item[0])
+    freed_now = 0
+    cleared_cnt = 0
     for _, size, path in entries:
-        if total_bytes <= target_bytes:
+        cur_pct = ((du["used"] - freed_now) / du["total"] * 100.0) if du["total"] > 0 else 0.0
+        if total_bytes <= target_bytes and cur_pct <= DISK_TRIM_TO_PCT:
             break
         try:
             os.remove(path)
             total_bytes -= size
+            freed_now += size
+            cleared_cnt += 1
             name = os.path.basename(path)
             vid = name.split(".")[0].split("_fmt_")[0].replace("_info", "").replace("_details", "")
             for k in [k for k in RAM_CACHE["audio"] if k == vid or k.startswith(f"{vid}:")]:
@@ -1099,15 +1211,33 @@ def enforce_cache_limit(protect_path: Optional[str] = None):
         except Exception:
             pass
 
+    if cleared_cnt:
+        _STORAGE_STATS["auto_cleared_files"] += cleared_cnt
+        _STORAGE_STATS["auto_cleared_mb"] += freed_now / (1024 * 1024)
+        _STORAGE_STATS["last_cleared_at"] = now
+        log(f"🧹 Storage guard cleared {cleared_cnt} file(s), freed {freed_now / (1024 * 1024):.1f}MB")
+
     # Keep preprocessed player solver cache bounded to newest 5 player versions.
     solver_files = sorted(
         glob.glob(os.path.join(YTDLP_CACHE_DIR, "challenge-solver", "player*")),
         key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0,
         reverse=True,
     )
-    for old_solver in solver_files[5:]:
+    for old_solver in solver_files[3 if high_disk else 5:]:
         try:
             os.remove(old_solver)
+        except Exception:
+            pass
+
+
+async def _storage_janitor_loop():
+    """Periodically enforce <80% disk usage so container storage never fills up."""
+    while True:
+        try:
+            await asyncio.sleep(60)
+            enforce_cache_limit()
+        except asyncio.CancelledError:
+            raise
         except Exception:
             pass
 
@@ -1199,6 +1329,12 @@ def _preset_height(format_id: Optional[str]) -> Optional[int]:
 def _video_format_expr(format_id: Optional[str]) -> str:
     cap_h = _preset_height(format_id)
     if cap_h:
+        if cap_h <= 360:
+            return (
+                "best[height<=360][ext=mp4][acodec!=none]/"
+                f"bestvideo[height<={cap_h}][ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/"
+                f"bestvideo[height<={cap_h}]+bestaudio/best[height<={cap_h}]"
+            )
         return (
             f"bestvideo[height<={cap_h}][ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/"
             f"bestvideo[height<={cap_h}][ext=mp4]+bestaudio[ext=m4a]/"
@@ -1867,6 +2003,41 @@ async def get_video_info(video_id: str):
 # AUDIO DOWNLOAD
 # =========================================================
 
+def _prefetch_head_chunk_sync(inp: dict, size: int = 262144):
+    """Best-effort fast head prefetch so PyTgCalls/browser audio starts immediately at byte 0."""
+    if not inp or not inp.get("url") or inp.get("head_chunk"):
+        return
+    if "m3u8" in (inp.get("protocol") or ""):
+        return
+    url = inp["url"]
+    headers = {k: v for k, v in (inp.get("headers") or {}).items() if k.lower() != "range"}
+    headers["Accept-Encoding"] = "identity"
+    headers["Range"] = f"bytes=0-{size - 1}"
+    proxies = {"http": inp["proxy"], "https": inp["proxy"]} if inp.get("proxy") else None
+    for attempt in range(2):
+        try:
+            r = requests.get(url, headers=headers, proxies=proxies, timeout=4)
+            if r.status_code < 400 and r.content:
+                inp["head_chunk"] = r.content
+                cr = r.headers.get("Content-Range", "")
+                if "/" in cr and cr.split("/")[-1].isdigit():
+                    inp["filesize"] = int(cr.split("/")[-1])
+                return
+        except Exception:
+            pass
+        if attempt == 0:
+            time.sleep(0.35)
+
+
+async def _warm_head_chunk_async(inp: dict, wait_sec: float = 0.9):
+    try:
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(IO_EXECUTOR, _prefetch_head_chunk_sync, inp)
+        await asyncio.wait_for(asyncio.shield(fut), timeout=wait_sec)
+    except Exception:
+        pass
+
+
 async def download_audio(video_id: str, format_id: Optional[str] = None):
     """Prepare audio stream (zero-disk live Google relay by default)."""
     if AUDIO_ZERO_DISK or ZERO_DISK:
@@ -1881,6 +2052,8 @@ async def download_audio(video_id: str, format_id: Optional[str] = None):
 
             pre_plan = _live_plan_from_cached_urls(video_id, "audio", format_id)
             if pre_plan:
+                if pre_plan.get("inputs"):
+                    await _warm_head_chunk_async(pre_plan["inputs"][0], wait_sec=0.8)
                 _store_ram_bucket("live_streams", task_key, time.time(), pre_plan)
                 log(f"⚡ Zero-disk audio reused extracted URLs for {video_id}")
                 return LIVE_STREAM_SENTINEL
@@ -1911,6 +2084,7 @@ async def download_audio(video_id: str, format_id: Optional[str] = None):
                     if f.get("url")
                 ]
                 if inputs:
+                    await _warm_head_chunk_async(inputs[0], wait_sec=0.9)
                     _store_ram_bucket(
                         "live_streams",
                         task_key,
@@ -2028,6 +2202,7 @@ async def _download_video_to_disk_unlocked(video_id: str, format_id: Optional[st
     if cached:
         return cached
 
+    enforce_cache_limit()
     temp = f"{CACHE_DIR}/{video_id}_temp.%(ext)s"
     cleanup_temp_files(video_id)
 
@@ -2221,6 +2396,9 @@ async def download(
     url: str,
     type: str = "audio",
     format_id: Optional[str] = Query(None),
+    wait: int = Query(0),
+    wait_timeout: int = Query(15),
+    dl: int = Query(0),
 ):
 
     cleanup_tokens()
@@ -2239,6 +2417,9 @@ async def download(
         )
 
     fmt_id = validate_format_id(format_id)
+    quality_lowered = False
+    if type == "video":
+        fmt_id, quality_lowered = _apply_load_video_cap(fmt_id, dl=dl)
 
     video_id = extract_video_id(
         url
@@ -2270,14 +2451,24 @@ async def download(
 
     # Start downloading immediately unless already cached or in flight.
     FAILED_DOWNLOADS.pop(f"{video_id}:{type}:{fmt_id or 'auto'}", None)
-    if not _get_cached_media_path(video_id, type, fmt_id) and not _get_live_stream_plan(video_id, type, fmt_id):
-        _ensure_download_task(video_id, type, fmt_id)
+    ready_now = bool(_get_cached_media_path(video_id, type, fmt_id) or _get_live_stream_plan(video_id, type, fmt_id))
+    if not ready_now:
+        task = _ensure_download_task(video_id, type, fmt_id)
+        if wait:
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=max(1, min(int(wait_timeout), 25)))
+            except Exception:
+                pass
+            ready_now = bool(_get_cached_media_path(video_id, type, fmt_id) or _get_live_stream_plan(video_id, type, fmt_id))
 
     return {
         "status": "success",
         "video_id": video_id,
         "type": type,
         "format_id": fmt_id,
+        "quality_lowered": quality_lowered,
+        "ready": ready_now,
+        "load": _get_load_state(),
         "token": token
     }
 
@@ -2617,19 +2808,26 @@ async def _live_progressive_proxy_response(
         first_end = min(req_start + first_chunk_sz - 1, req_end) if req_end is not None else (req_start + first_chunk_sz - 1)
         extracted_at = float(inp.get("extracted_at") or 0)
         first_data = b""
-        total_size = None
-        for attempt in range(5):
-            try:
-                first_data, total_size = await loop.run_in_executor(IO_EXECUTOR, fetch_chunk, req_start, first_end)
-                break
-            except Exception as exc:
-                if "HTTP Error 403" in str(exc) and attempt < 4:
-                    # YouTube tv_downgraded injects a pre-roll ad wait (typically 4-10s) before returning 206.
-                    elapsed = (time.time() - extracted_at) if extracted_at else (attempt * 2.0)
-                    wait_sec = max(1.2, min(4.6, 4.8 - elapsed)) if attempt == 0 else 1.8
-                    await asyncio.sleep(wait_sec)
-                    continue
-                raise HTTPException(status_code=502, detail=f"Google stream failed: {exc}")
+        total_size = file_size
+        prefetched = inp.get("head_chunk")
+        if req_start == 0 and prefetched and acquire_slot:
+            need_len = (first_end - req_start + 1) if first_end is not None else len(prefetched)
+            if len(prefetched) >= need_len or (file_size and len(prefetched) == file_size):
+                first_data = prefetched[:need_len]
+                total_size = file_size
+        if not first_data:
+            for attempt in range(5):
+                try:
+                    first_data, total_size = await loop.run_in_executor(IO_EXECUTOR, fetch_chunk, req_start, first_end)
+                    break
+                except Exception as exc:
+                    if "HTTP Error 403" in str(exc) and attempt < 4:
+                        # YouTube tv_downgraded injects a pre-roll ad wait (typically 4-10s) before returning 206.
+                        elapsed = (time.time() - extracted_at) if extracted_at else (attempt * 2.0)
+                        wait_sec = max(1.2, min(4.6, 4.8 - elapsed)) if attempt == 0 else 1.8
+                        await asyncio.sleep(wait_sec)
+                        continue
+                    raise HTTPException(status_code=502, detail=f"Google stream failed: {exc}")
 
         if total_size:
             file_size = total_size
@@ -3024,6 +3222,21 @@ async def stream(
                     ext=inputs[0].get("ext") or ("m4a" if type == "audio" else "mp4"),
                     attachment=attachment,
                 )
+        # For explicit browser/quality file downloads (dl=1), materialize seekable MP4 when within disk budget
+        # so clients receive an exact Content-Length instead of chunked 0 KB progress.
+        if attachment and type == "video" and len(inputs) > 1:
+            enforce_cache_limit()
+            du_now = _disk_stats_raw()
+            est_bytes = plan.get("est_bytes") or 0
+            fits_budget = (
+                du_now["used_pct"] < MAX_DISK_USAGE_PCT
+                and (not est_bytes or est_bytes <= MAX_DISK_FILE_MB * 1024 * 1024)
+                and (du_now["free"] == 0 or du_now["free"] > max(est_bytes * 1.4, 80 * 1024 * 1024))
+            )
+            if fits_budget:
+                file_path = await _download_video_to_disk(video_id, fmt_id, fmt_expr)
+                if file_path and os.path.isfile(file_path) and os.path.getsize(file_path) >= 4096:
+                    return media_range_response(request, file_path, "video/mp4", f"{video_id}.mp4", attachment=True)
         try:
             return await _live_ffmpeg_stream_response(request, video_id, plan, local_port=local_port, attachment=attachment)
         except HTTPException as exc:
@@ -3312,6 +3525,8 @@ async def health():
         "max_ytdlp_pipe_streams": MAX_YTDLP_PIPE_STREAMS,
         "max_proxy_streams": MAX_PROXY_STREAMS,
         "active_slots": dict(ACTIVE_STREAM_SLOTS),
+        "load": _get_load_state(),
+        "storage": get_storage_stats(),
         "pool_summary": {
             "mode": pstat["mode"],
             "total_cookies": pstat["total_cookies"],

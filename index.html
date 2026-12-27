@@ -626,12 +626,95 @@
         row.className = "q-item";
         row.dataset.fmt = f.format_id;
         const codec = kind === "audio" ? (f.acodec || "") : `${f.vcodec || ""}`.split(".")[0];
-        row.innerHTML = `<span>${escapeHtml(f.label)} <small style="color:var(--muted)">(${escapeHtml(codec)} · #${escapeHtml(f.format_id)})</small></span><span style="color:var(--accent-2);white-space:nowrap">${escapeHtml(sizeTxt)} ▶</span>`;
+        const infoSpan = document.createElement("span");
+        infoSpan.innerHTML = `${escapeHtml(f.label)} <small style="color:var(--muted)">(${escapeHtml(codec)} · #${escapeHtml(f.format_id)}) · ${escapeHtml(sizeTxt)}</small>`;
+
+        const actWrap = document.createElement("span");
+        actWrap.style.cssText = "display:flex;align-items:center;gap:6px;white-space:nowrap;";
+
+        const playBtn = document.createElement("button");
+        playBtn.type = "button";
+        playBtn.className = "btn";
+        playBtn.style.cssText = "padding:4px 9px;font-size:12px;";
+        playBtn.textContent = "Play ▶";
+        playBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          onQualitySelect(kind, f.format_id);
+          fetchStream();
+        };
+
+        const dlBtn = document.createElement("button");
+        dlBtn.type = "button";
+        dlBtn.className = "btn primary";
+        dlBtn.style.cssText = "padding:4px 9px;font-size:12px;";
+        dlBtn.textContent = "Download ⬇";
+        dlBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          downloadQuality(kind, f.format_id, f.label);
+        };
+
+        actWrap.appendChild(playBtn);
+        actWrap.appendChild(dlBtn);
+        row.appendChild(infoSpan);
+        row.appendChild(actWrap);
         row.onclick = () => {
           onQualitySelect(kind, f.format_id);
           fetchStream();
         };
         listEl.appendChild(row);
+      }
+    }
+
+    async function downloadQuality(kind, fmtId, labelText) {
+      const raw = document.getElementById("ytUrl").value.trim();
+      if (!raw) return;
+      onQualitySelect(kind, fmtId);
+      const base = getApiBase();
+      const activeMedia = document.querySelector("#playerHost video, #playerHost audio");
+      if (activeMedia && !activeMedia.paused) {
+        activeMedia.pause();
+      }
+      setBusy(true);
+      startTimer(`Preparing ${kind} download (${labelText || fmtId})...`);
+      const fmtParam = fmtId ? `&format_id=${encodeURIComponent(fmtId)}` : "";
+      const logs = [`1) GET ${base}/download?url=...&type=${kind}${fmtParam}&dl=1&wait=1`];
+      writeLog(logs);
+
+      try {
+        const t0 = performance.now();
+        const dlRes = await fetch(`${base}/download?url=${encodeURIComponent(raw)}&type=${encodeURIComponent(kind)}${fmtParam}&dl=1&wait=1&wait_timeout=15`);
+        const dlData = await dlRes.json();
+        const dt = ((performance.now() - t0) / 1000).toFixed(2);
+        if (!dlRes.ok || dlData.status !== "success") {
+          logs.push(`Token failed: HTTP ${dlRes.status} in ${dt}s`);
+          logs.push(JSON.stringify(dlData, null, 2));
+          writeLog(logs);
+          stopTimer(`Download failed (${dlRes.status})`);
+          return;
+        }
+        const dlUrl = `${base}/stream/${encodeURIComponent(dlData.video_id)}?type=${encodeURIComponent(kind)}&token=${encodeURIComponent(dlData.token)}&dl=1`;
+        logs.push(`Ready in ${dt}s -> triggering ${kind} file download: ${dlUrl}`);
+        writeLog(logs);
+
+        const a = document.createElement("a");
+        a.href = dlUrl;
+        a.download = `${dlData.video_id}.${kind === "video" ? "mp4" : "m4a"}`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+
+        const openLink = document.getElementById("openStreamLink");
+        openLink.href = `${base}/stream/${encodeURIComponent(dlData.video_id)}?type=${encodeURIComponent(kind)}&token=${encodeURIComponent(dlData.token)}`;
+        const saveLink = document.getElementById("downloadFileLink");
+        saveLink.href = dlUrl;
+        saveLink.download = a.download;
+        stopTimer(`Download started (${labelText || fmtId}) in ${dt}s`);
+      } catch (e) {
+        logs.push("Download error: " + e.message);
+        writeLog(logs);
+        stopTimer("Download failed: " + e.message);
+      } finally {
+        setBusy(false);
       }
     }
 
