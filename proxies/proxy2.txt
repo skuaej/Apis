@@ -1,1 +1,1 @@
-﻿# Put proxy URL for slot 2 here (pairs with cookies2.txt)
+# Put proxy URL for slot 2 here (pairs with cookies2.txt), e.g. http://user:pass@host:port or socks5://host:port

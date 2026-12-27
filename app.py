@@ -178,7 +178,7 @@ def _mask_proxy(url: str) -> str:
 
 
 def _normalize_proxy_line(line: str) -> Optional[str]:
-    raw = (line or "").strip()
+    raw = (line or "").replace("\ufeff", "").strip()
     if not raw or raw.startswith("#"):
         return None
     if "://" in raw:
@@ -196,11 +196,11 @@ def _parse_cookie_meta(path: str) -> dict:
     cookie_lines = []
     domains = set()
     try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        with open(path, "r", encoding="utf-8-sig", errors="ignore") as f:
             raw_text = f.read()
         raw_sha = hashlib.sha256(raw_text.encode("utf-8", "ignore")).hexdigest()
         for ln in raw_text.splitlines():
-            s = ln.strip()
+            s = ln.lstrip("\ufeff").strip()
             if not s:
                 continue
             if s.startswith("#") and not s.startswith("#HttpOnly_"):
@@ -315,7 +315,7 @@ def _discover_proxy_files() -> list:
         lines = []
         raw_text = ""
         try:
-            with open(ap, "r", encoding="utf-8", errors="ignore") as f:
+            with open(ap, "r", encoding="utf-8-sig", errors="ignore") as f:
                 raw_text = f.read()
             for ln in raw_text.splitlines():
                 norm = _normalize_proxy_line(ln)
