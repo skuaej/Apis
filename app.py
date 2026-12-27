@@ -2350,16 +2350,17 @@ async def download_status(
 # INLINE MEDIA RESPONSE WITH HTTP RANGE SUPPORT
 # =========================================================
 
-def media_range_response(request: Request, path: str, media_type: str, filename: str):
+def media_range_response(request: Request, path: str, media_type: str, filename: str, attachment: bool = False):
     file_size = os.path.getsize(path)
     if file_size <= 0:
         raise HTTPException(status_code=404, detail="Media file is empty")
     range_header = request.headers.get("range")
     start, end = 0, file_size - 1
     status_code = 200
+    disp = "attachment" if attachment else "inline"
     headers = {
         "Accept-Ranges": "bytes",
-        "Content-Disposition": f'inline; filename="{filename}"',
+        "Content-Disposition": f'{disp}; filename="{filename}"',
         "Cache-Control": "public, max-age=3600",
     }
 
@@ -2470,7 +2471,7 @@ def _terminate_subproc(proc):
         pass
 
 
-async def _ytdlp_pipe_stream_response(request: Request, video_id: str, fmt_expr: str, kind: str = "video", ext: str = "mp4"):
+async def _ytdlp_pipe_stream_response(request: Request, video_id: str, fmt_expr: str, kind: str = "video", ext: str = "mp4", attachment: bool = False):
     """Stream a single progressive format directly via yt-dlp stdout with zero disk usage."""
     release_slot = await _acquire_stream_slot(YTDLP_PIPE_SEMAPHORE, "subproc-stream", "ytdlp_pipe")
     proc = None
@@ -2543,12 +2544,14 @@ async def _ytdlp_pipe_stream_response(request: Request, video_id: str, fmt_expr:
             _terminate_subproc(proc)
 
     ext_clean = ext.lstrip(".") or ("m4a" if kind == "audio" else "mp4")
+    disp = "attachment" if attachment else "inline"
     return StreamingResponse(
         gen(),
         status_code=200,
         media_type=_mime_for_ext(ext_clean, kind),
         headers={
-            "Content-Disposition": f'inline; filename="{video_id}.{ext_clean}"',
+            "Content-Disposition": f'{disp}; filename="{video_id}.{ext_clean}"',
+            "Accept-Ranges": "none",
             "Cache-Control": "no-store",
         },
     )
@@ -2560,6 +2563,7 @@ async def _live_progressive_proxy_response(
     inp: dict,
     kind: str = "video",
     acquire_slot: bool = True,
+    attachment: bool = False,
 ):
     """Stream a single progressive Google URL via keep-alive 1MB Range chunks with read-ahead prefetch."""
     release_slot = (
@@ -2632,9 +2636,10 @@ async def _live_progressive_proxy_response(
             if req_end is None or req_end >= file_size:
                 req_end = file_size - 1
 
+        disp = "attachment" if attachment else "inline"
         resp_headers = {
             "Accept-Ranges": "bytes",
-            "Content-Disposition": f'inline; filename="{video_id}.{ext}"',
+            "Content-Disposition": f'{disp}; filename="{video_id}.{ext}"',
             "Cache-Control": "no-store",
         }
         if file_size and req_end is not None:
@@ -2718,15 +2723,15 @@ async def internal_range_feed(request: Request, feed_id: str):
     return await _live_progressive_proxy_response(request, feed_id, inp, kind="video", acquire_slot=False)
 
 
-async def _spawn_ffmpeg_pipe(request: Request, video_id: str, input_specs: list, is_webm: bool, cleanup_cb=None):
+async def _spawn_ffmpeg_pipe(request: Request, video_id: str, input_specs: list, is_webm: bool, cleanup_cb=None, attachment: bool = False, transcode_audio_aac: bool = False):
     release_slot = await _acquire_stream_slot(FFMPEG_STREAM_SEMAPHORE, "ffmpeg-stream", "ffmpeg")
     proc = None
     try:
         cmd = [
             "ffmpeg",
             "-loglevel", "error",
-            "-probesize", "500000",
-            "-analyzeduration", "500000",
+            "-probesize", "2000000",
+            "-analyzeduration", "2000000",
             "-fflags", "+nobuffer+discardcorrupt",
             "-flush_packets", "1",
         ]
@@ -2738,7 +2743,8 @@ async def _spawn_ffmpeg_pipe(request: Request, video_id: str, input_specs: list,
             media_type = "video/webm"
             ext = ".webm"
         else:
-            cmd.extend(["-c", "copy", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "pipe:1"])
+            acodec_args = ["-c:v", "copy", "-c:a", "aac", "-b:a", "128k"] if transcode_audio_aac else ["-c", "copy"]
+            cmd.extend([*acodec_args, "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "pipe:1"])
             media_type = "video/mp4"
             ext = ".mp4"
 
@@ -2748,8 +2754,16 @@ async def _spawn_ffmpeg_pipe(request: Request, video_id: str, input_specs: list,
             stderr=asyncio.subprocess.PIPE,
         )
 
+        # Ensure ffmpeg outputs real muxed frames (>= 8KB unless clean EOF) before committing 200 OK.
+        startup_buf = bytearray()
+        deadline = time.time() + 28
         try:
-            first_chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=25)
+            while len(startup_buf) < 8192:
+                rem = max(0.5, deadline - time.time())
+                chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=rem)
+                if not chunk:
+                    break
+                startup_buf.extend(chunk)
         except Exception as exc:
             if cleanup_cb:
                 cleanup_cb()
@@ -2757,7 +2771,8 @@ async def _spawn_ffmpeg_pipe(request: Request, video_id: str, input_specs: list,
             release_slot()
             raise HTTPException(status_code=502, detail=f"Live stream startup failed: {exc}")
 
-        if not first_chunk:
+        first_chunk = bytes(startup_buf)
+        if not first_chunk or (len(first_chunk) < 1024 and proc.returncode not in (None, 0)):
             if cleanup_cb:
                 cleanup_cb()
             err_bytes = await proc.stderr.read()
@@ -2804,18 +2819,20 @@ async def _spawn_ffmpeg_pipe(request: Request, video_id: str, input_specs: list,
                 cleanup_cb()
             _terminate_subproc(proc)
 
+    disp = "attachment" if attachment else "inline"
     return StreamingResponse(
         stream_gen(),
         status_code=200,
         media_type=media_type,
         headers={
-            "Content-Disposition": f'inline; filename="{video_id}{ext}"',
+            "Content-Disposition": f'{disp}; filename="{video_id}{ext}"',
+            "Accept-Ranges": "none",
             "Cache-Control": "no-store",
         },
     )
 
 
-async def _live_ffmpeg_stream_response(request: Request, video_id: str, plan: dict, local_port: int = LISTEN_PORT):
+async def _live_ffmpeg_stream_response(request: Request, video_id: str, plan: dict, local_port: int = LISTEN_PORT, attachment: bool = False):
     """Stream videos through ffmpeg fed by 1MB Range loopback proxies, falling back to direct ffmpeg."""
     now = time.time()
     for k in [k for k, (ts, _) in FEED_STREAMS.items() if now - ts > URL_CACHE_TTL]:
@@ -2847,28 +2864,47 @@ async def _live_ffmpeg_stream_response(request: Request, video_id: str, plan: di
             FEED_STREAMS.pop(fid, None)
 
     is_webm = bool(plan.get("is_webm"))
+    inps = plan.get("inputs") or []
+    transcode_audio_aac = (not is_webm) and len(inps) > 1 and inps[-1].get("ext") == "webm"
     try:
-        return await _spawn_ffmpeg_pipe(request, video_id, feed_specs, is_webm, cleanup_cb=_cleanup_feeds)
+        return await _spawn_ffmpeg_pipe(
+            request,
+            video_id,
+            feed_specs,
+            is_webm,
+            cleanup_cb=_cleanup_feeds,
+            attachment=attachment,
+            transcode_audio_aac=transcode_audio_aac,
+        )
     except HTTPException as exc:
         _cleanup_feeds()
         if exc.status_code == 503:
             raise
         log(f"⚠️ Loopback Range feed failed ({video_id}), retrying direct ffmpeg: {exc.detail[:120]}")
-        return await _spawn_ffmpeg_pipe(request, video_id, direct_specs, is_webm)
+        return await _spawn_ffmpeg_pipe(
+            request,
+            video_id,
+            direct_specs,
+            is_webm,
+            attachment=attachment,
+            transcode_audio_aac=transcode_audio_aac,
+        )
 
 
 # =========================================================
 # STREAM
 # =========================================================
 
-@app.get(
-    "/stream/{video_id}"
+@app.api_route(
+    "/stream/{video_id}",
+    methods=["GET", "HEAD"],
 )
 async def stream(
     request: Request,
     video_id: str,
     type: str,
     token: Optional[str] = Query(None),
+    dl: int = Query(0),
     X_Download_Token: Optional[str] = Header(None)
 ):
 
@@ -2925,11 +2961,37 @@ async def stream(
                 headers={"Retry-After": "5"},
             )
 
+    attachment = bool(dl)
+    disp = "attachment" if attachment else "inline"
+
     if path == LIVE_STREAM_SENTINEL:
         plan = _get_live_stream_plan(video_id, type, fmt_id)
         if not plan:
             raise HTTPException(status_code=404, detail="Live stream plan expired")
         inputs = plan.get("inputs") or []
+        if request.method == "HEAD":
+            if len(inputs) == 1:
+                ext = (inputs[0].get("ext") or ("m4a" if type == "audio" else "mp4")).lstrip(".")
+                head_hdrs = {
+                    "Accept-Ranges": "bytes",
+                    "Content-Disposition": f'{disp}; filename="{video_id}.{ext}"',
+                    "Cache-Control": "no-store",
+                }
+                if inputs[0].get("filesize"):
+                    head_hdrs["Content-Length"] = str(inputs[0]["filesize"])
+                return StreamingResponse(iter(()), status_code=200, media_type=_mime_for_ext(ext, type), headers=head_hdrs)
+            is_webm = bool(plan.get("is_webm"))
+            ext = "webm" if is_webm else "mp4"
+            return StreamingResponse(
+                iter(()),
+                status_code=200,
+                media_type="video/webm" if is_webm else "video/mp4",
+                headers={
+                    "Accept-Ranges": "none",
+                    "Content-Disposition": f'{disp}; filename="{video_id}.{ext}"',
+                    "Cache-Control": "no-store",
+                },
+            )
         if type == "audio":
             fmt_expr = f"{fmt_id}/bestaudio[ext=m4a]/bestaudio" if fmt_id else "bestaudio[ext=m4a]/bestaudio"
         else:
@@ -2937,7 +2999,7 @@ async def stream(
         local_port = int(os.getenv("PORT") or (request.scope.get("server") or (None, LISTEN_PORT))[1] or LISTEN_PORT)
         if len(inputs) == 1 and "m3u8" not in inputs[0].get("protocol", ""):
             try:
-                return await _live_progressive_proxy_response(request, video_id, inputs[0], kind=type)
+                return await _live_progressive_proxy_response(request, video_id, inputs[0], kind=type, attachment=attachment)
             except HTTPException as exc:
                 if exc.status_code == 503:
                     raise
@@ -2949,7 +3011,7 @@ async def stream(
                 refreshed_inputs = (refreshed_plan or {}).get("inputs") or []
                 if len(refreshed_inputs) == 1 and "m3u8" not in refreshed_inputs[0].get("protocol", ""):
                     try:
-                        return await _live_progressive_proxy_response(request, video_id, refreshed_inputs[0], kind=type)
+                        return await _live_progressive_proxy_response(request, video_id, refreshed_inputs[0], kind=type, attachment=attachment)
                     except HTTPException as exc2:
                         if exc2.status_code == 503:
                             raise
@@ -2960,9 +3022,10 @@ async def stream(
                     fmt_expr,
                     kind=type,
                     ext=inputs[0].get("ext") or ("m4a" if type == "audio" else "mp4"),
+                    attachment=attachment,
                 )
         try:
-            return await _live_ffmpeg_stream_response(request, video_id, plan, local_port=local_port)
+            return await _live_ffmpeg_stream_response(request, video_id, plan, local_port=local_port, attachment=attachment)
         except HTTPException as exc:
             if exc.status_code == 503:
                 raise
@@ -2974,7 +3037,7 @@ async def stream(
             file_path = await _download_video_to_disk(video_id, fmt_id, fmt_expr)
             if not file_path:
                 raise HTTPException(status_code=404, detail="Download failed")
-            return media_range_response(request, file_path, "video/mp4", f"{video_id}.mp4")
+            return media_range_response(request, file_path, "video/mp4", f"{video_id}.mp4", attachment=attachment)
 
     if not path:
         task_key = f"{video_id}:{type}:{fmt_id or 'auto'}"
@@ -3001,7 +3064,20 @@ async def stream(
         ext = os.path.splitext(path)[1].lower()
         media_type = "video/webm" if ext == ".webm" else "video/mp4"
         filename = f"{video_id}{ext or '.mp4'}"
-    return media_range_response(request, path, media_type, filename)
+    if request.method == "HEAD":
+        fsize = os.path.getsize(path) if os.path.isfile(path) else 0
+        return StreamingResponse(
+            iter(()),
+            status_code=200,
+            media_type=media_type,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(fsize),
+                "Content-Disposition": f'{disp}; filename="{filename}"',
+                "Cache-Control": "public, max-age=3600",
+            },
+        )
+    return media_range_response(request, path, media_type, filename, attachment=attachment)
 
 
 @app.get("/direct/{video_id}")

@@ -831,8 +831,14 @@
         const openLink = document.getElementById("openStreamLink");
         openLink.href = streamUrl;
         const saveLink = document.getElementById("downloadFileLink");
-        saveLink.href = streamUrl;
+        saveLink.href = `${streamUrl}&dl=1`;
         saveLink.download = `${dlData.video_id}.${mediaType === "video" ? "mp4" : "m4a"}`;
+        saveLink.onclick = () => {
+          const mediaEl = document.querySelector("#playerHost video, #playerHost audio");
+          if (mediaEl && !mediaEl.paused) {
+            mediaEl.pause();
+          }
+        };
 
         document.getElementById("playerCard").classList.remove("hidden");
       } catch (e) {
