@@ -1171,6 +1171,8 @@ def enforce_cache_limit(protect_path: Optional[str] = None):
     protect_abs = os.path.abspath(protect_path) if protect_path else None
     now = time.time()
     du = _disk_stats_raw()
+    low_free = du["free"] > 0 and du["free"] < 200 * 1024 * 1024
+    cache_trigger_bytes = int(max_bytes * (MAX_DISK_USAGE_PCT / 100.0))
     high_disk = du["used_pct"] >= MAX_DISK_USAGE_PCT
 
     for path in set(patterns):
@@ -1181,11 +1183,11 @@ def enforce_cache_limit(protect_path: Optional[str] = None):
         total_bytes += st.st_size
         if protect_abs and os.path.abspath(path) == protect_abs:
             continue
-        if not high_disk and now - st.st_mtime < 90:
+        if not low_free and now - st.st_mtime < 120:
             continue
         entries.append((st.st_mtime, st.st_size, path))
 
-    if total_bytes <= max_bytes and not high_disk:
+    if total_bytes <= cache_trigger_bytes and not high_disk and not low_free:
         return
 
     entries.sort(key=lambda item: item[0])
@@ -1193,7 +1195,7 @@ def enforce_cache_limit(protect_path: Optional[str] = None):
     cleared_cnt = 0
     for _, size, path in entries:
         cur_pct = ((du["used"] - freed_now) / du["total"] * 100.0) if du["total"] > 0 else 0.0
-        if total_bytes <= target_bytes and cur_pct <= DISK_TRIM_TO_PCT:
+        if total_bytes <= target_bytes and not low_free and (not high_disk or cur_pct <= DISK_TRIM_TO_PCT or total_bytes <= target_bytes):
             break
         try:
             os.remove(path)
@@ -3229,8 +3231,7 @@ async def stream(
             du_now = _disk_stats_raw()
             est_bytes = plan.get("est_bytes") or 0
             fits_budget = (
-                du_now["used_pct"] < MAX_DISK_USAGE_PCT
-                and (not est_bytes or est_bytes <= MAX_DISK_FILE_MB * 1024 * 1024)
+                (not est_bytes or est_bytes <= MAX_DISK_FILE_MB * 1024 * 1024)
                 and (du_now["free"] == 0 or du_now["free"] > max(est_bytes * 1.4, 80 * 1024 * 1024))
             )
             if fits_budget:
