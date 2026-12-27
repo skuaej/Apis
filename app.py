@@ -566,6 +566,26 @@ def _cache_extracted_urls(video_id: str, info_data: dict):
         )
 
 
+def _preset_height(format_id: Optional[str]) -> Optional[int]:
+    if not format_id:
+        return None
+    m = re.fullmatch(r"(\d{3,4})p", format_id.strip().lower())
+    return int(m.group(1)) if m else None
+
+
+def _video_format_expr(format_id: Optional[str]) -> str:
+    cap_h = _preset_height(format_id)
+    if cap_h:
+        return (
+            f"bestvideo[height<={cap_h}][ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/"
+            f"bestvideo[height<={cap_h}][ext=mp4]+bestaudio[ext=m4a]/"
+            f"bestvideo[height<={cap_h}]+bestaudio/best[height<={cap_h}]"
+        )
+    if format_id:
+        return f"{format_id}+bestaudio[ext=m4a]/{format_id}+bestaudio/{format_id}/best"
+    return "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]"
+
+
 def _live_plan_from_cached_urls(video_id: str, media_type: str, format_id: Optional[str]) -> Optional[dict]:
     """Build a zero-disk live_streams plan from RAM_CACHE['urls'] without spawning yt-dlp."""
     cached = RAM_CACHE["urls"].get(video_id)
@@ -596,7 +616,27 @@ def _live_plan_from_cached_urls(video_id: str, media_type: str, format_id: Optio
             return None
         inputs = [_as_input(target)]
     else:
-        v_target = formats.get(format_id) if format_id else payload.get("best_720p_video")
+        cap_h = _preset_height(format_id)
+        if cap_h:
+            candidates = [
+                f for f in formats.values()
+                if f.get("url") and f.get("vcodec") != "none" and 0 < int(f.get("height") or 0) <= cap_h
+            ]
+            if candidates:
+                v_target = max(
+                    candidates,
+                    key=lambda f: (
+                        int(f.get("height") or 0) == cap_h,
+                        int(f.get("height") or 0),
+                        1 if str(f.get("vcodec") or "").lower().startswith(("avc", "h264")) else 0,
+                        1 if f.get("ext") == "mp4" else 0,
+                        float(f.get("tbr") or 0),
+                    ),
+                )
+            else:
+                v_target = None
+        else:
+            v_target = formats.get(format_id) if format_id else payload.get("best_720p_video")
         if not v_target or not v_target.get("url"):
             return None
         if (v_target.get("acodec") or "none") != "none":
@@ -1455,11 +1495,7 @@ async def download_video(video_id: str, format_id: Optional[str] = None):
             log(f"⚡ Zero-disk video reused extracted URLs for {video_id}")
             return LIVE_STREAM_SENTINEL
 
-        fmt_expr = (
-            f"{format_id}+bestaudio[ext=m4a]/{format_id}+bestaudio/{format_id}/best"
-            if format_id
-            else "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]"
-        )
+        fmt_expr = _video_format_expr(format_id)
 
         # Probe size & duration first so huge/long videos (e.g. 1080p full movies) stream live without OOM/timeout.
         ok_probe, probe_info, probe_err = await run_ydl(
@@ -2260,11 +2296,7 @@ async def stream(
         if type == "audio":
             fmt_expr = f"{fmt_id}/bestaudio[ext=m4a]/bestaudio" if fmt_id else "bestaudio[ext=m4a]/bestaudio"
         else:
-            fmt_expr = (
-                f"{fmt_id}+bestaudio[ext=m4a]/{fmt_id}+bestaudio/{fmt_id}/best"
-                if fmt_id
-                else "bestvideo[height<=720]+bestaudio/best[height<=720]"
-            )
+            fmt_expr = _video_format_expr(fmt_id)
         local_port = int(os.getenv("PORT") or (request.scope.get("server") or (None, LISTEN_PORT))[1] or LISTEN_PORT)
         if len(inputs) == 1 and "m3u8" not in inputs[0].get("protocol", ""):
             try:
