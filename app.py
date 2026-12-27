@@ -84,12 +84,12 @@ SEARCH_SEMAPHORE = asyncio.Semaphore(max(1, int(os.getenv("SEARCH_CONCURRENCY", 
 MAX_FFMPEG_STREAMS = max(1, int(os.getenv("MAX_FFMPEG_STREAMS", "4")))
 MAX_YTDLP_PIPE_STREAMS = max(1, int(os.getenv("MAX_YTDLP_PIPE_STREAMS", "2")))
 MAX_SUBPROC_STREAMS = MAX_FFMPEG_STREAMS
-MAX_PROXY_STREAMS = max(16, int(os.getenv("MAX_PROXY_STREAMS", "32")))
+MAX_PROXY_STREAMS = max(16, int(os.getenv("MAX_PROXY_STREAMS", "64")))
 FFMPEG_STREAM_SEMAPHORE = asyncio.Semaphore(MAX_FFMPEG_STREAMS)
 YTDLP_PIPE_SEMAPHORE = asyncio.Semaphore(MAX_YTDLP_PIPE_STREAMS)
 PROXY_STREAM_SEMAPHORE = asyncio.Semaphore(MAX_PROXY_STREAMS)
 ACTIVE_STREAM_SLOTS = {"proxy": 0, "ffmpeg": 0, "ytdlp_pipe": 0}
-IO_EXECUTOR = ThreadPoolExecutor(max_workers=max(24, MAX_PROXY_STREAMS + MAX_FFMPEG_STREAMS))
+IO_EXECUTOR = ThreadPoolExecutor(max_workers=min(64, max(36, MAX_PROXY_STREAMS)))
 INFO_TIMEOUT = max(10, int(os.getenv("INFO_TIMEOUT", "45")))
 DOWNLOAD_TIMEOUT = max(20, int(os.getenv("DOWNLOAD_TIMEOUT", "120")))
 STREAM_WAIT_TIMEOUT = max(15, int(os.getenv("STREAM_WAIT_TIMEOUT", "95")))
@@ -105,7 +105,7 @@ VIDEO_ZERO_DISK = os.getenv("VIDEO_ZERO_DISK", "1") == "1"
 ZERO_DISK = os.getenv("ZERO_DISK", "1") == "1"
 AUDIO_ZERO_DISK = os.getenv("AUDIO_ZERO_DISK", "1" if ZERO_DISK else "0") == "1"
 LISTEN_PORT = int(os.getenv("PORT", "10000"))
-MAX_INFO_CACHE = 400
+MAX_INFO_CACHE = 600
 JS_RUNTIMES = os.getenv("YTDLP_JS_RUNTIMES", "node,deno")
 URL_CACHE_TTL = 14400  # 4 hours
 
@@ -1088,14 +1088,14 @@ def _get_load_state() -> dict:
 
     if (
         ffmpeg_n >= max(2, MAX_FFMPEG_STREAMS - 1)
-        or proxy_n >= max(16, int(MAX_PROXY_STREAMS * 0.7))
-        or inflight_n >= 6
+        or proxy_n >= max(40, int(MAX_PROXY_STREAMS * 0.65))
+        or inflight_n >= 8
         or (rss_mb >= RAM_TRIM_MB)
         or (cpu_load >= HIGH_LOAD_CPU and (ffmpeg_n + pipe_n) >= 1)
     ):
         level = "high"
         auto_cap = "360p"
-    elif (ffmpeg_n >= 1 and inflight_n >= 3) or proxy_n >= max(10, int(MAX_PROXY_STREAMS * 0.45)):
+    elif (ffmpeg_n >= 1 and inflight_n >= 4) or proxy_n >= max(24, int(MAX_PROXY_STREAMS * 0.4)):
         level = "elevated"
         auto_cap = "480p"
     else:
@@ -1820,7 +1820,7 @@ async def search_youtube(
             "count": len(results),
             "results": results,
         }
-        if len(RAM_CACHE["search"]) >= 250:
+        if len(RAM_CACHE["search"]) >= 400:
             oldest = min(RAM_CACHE["search"], key=lambda k: RAM_CACHE["search"][k][0])
             RAM_CACHE["search"].pop(oldest, None)
         RAM_CACHE["search"][cache_key] = (time.time(), payload)
