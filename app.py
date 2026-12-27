@@ -1304,6 +1304,7 @@ def _cache_extracted_urls(video_id: str, info_data: dict, proxy_url: Optional[st
     formats_map = {}
     best_m4a = None
     best_any_audio = None
+    lowest_audio = None
     best_720p_mp4 = None
     best_720p_any = None
 
@@ -1341,6 +1342,13 @@ def _cache_extracted_urls(video_id: str, info_data: dict, proxy_url: Optional[st
                 best_m4a = entry
             if best_any_audio is None or entry["abr"] > best_any_audio["abr"]:
                 best_any_audio = entry
+            if lowest_audio is None:
+                lowest_audio = entry
+            else:
+                cur_ok = 1 if lowest_audio["abr"] >= 40 else 0
+                new_ok = 1 if entry["abr"] >= 40 else 0
+                if (new_ok, -entry["abr"] if entry["abr"] > 0 else -9999) > (cur_ok, -lowest_audio["abr"] if lowest_audio["abr"] > 0 else -9999):
+                    lowest_audio = entry
         elif vcodec != "none" and (height == 0 or height <= 720):
             score = (height, entry["tbr"])
             if ext == "mp4" and (best_720p_mp4 is None or score > (best_720p_mp4["height"], best_720p_mp4["tbr"])):
@@ -1358,6 +1366,7 @@ def _cache_extracted_urls(video_id: str, info_data: dict, proxy_url: Optional[st
                 "extracted_at": now,
                 "formats": formats_map,
                 "best_audio": best_m4a or best_any_audio,
+                "lowest_audio": lowest_audio or best_m4a or best_any_audio,
                 "best_720p_video": best_720p_mp4 or best_720p_any,
             },
         )
@@ -1368,6 +1377,14 @@ def _preset_height(format_id: Optional[str]) -> Optional[int]:
         return None
     m = re.fullmatch(r"(\d{3,4})p", format_id.strip().lower())
     return int(m.group(1)) if m else None
+
+
+def _audio_format_expr(format_id: Optional[str]) -> str:
+    if format_id and format_id.strip().lower() in ("low", "lowest", "eco"):
+        return "worstaudio[abr>=40]/worstaudio/bestaudio[abr<=64]/bestaudio[ext=m4a]/bestaudio"
+    if format_id:
+        return f"{format_id}/bestaudio[ext=m4a]/bestaudio"
+    return "bestaudio[ext=m4a]/bestaudio"
 
 
 def _video_format_expr(format_id: Optional[str]) -> str:
@@ -1415,7 +1432,10 @@ def _live_plan_from_cached_urls(video_id: str, media_type: str, format_id: Optio
         }
 
     if media_type == "audio":
-        target = formats.get(format_id) if format_id else best_audio
+        if format_id and format_id.strip().lower() in ("low", "lowest", "eco"):
+            target = payload.get("lowest_audio") or best_audio
+        else:
+            target = formats.get(format_id) if format_id else best_audio
         if not target or not target.get("url"):
             return None
         inputs = [_as_input(target)]
@@ -1748,10 +1768,24 @@ def _format_quality_lists(info_data: dict):
 ACTIVE_SEARCH_LOCKS = {}
 
 
+def _trigger_search_prewarm(results: list, prewarm: Optional[str], prewarm_fmt: Optional[str]):
+    if not prewarm or not results:
+        return
+    p_kind = "video" if str(prewarm).strip().lower() in ("video", "v") else "audio"
+    top_vid = results[0].get("video_id")
+    if not top_vid or not VIDEO_ID_RE.match(top_vid):
+        return
+    fmt_id = validate_format_id(prewarm_fmt)
+    if not _get_cached_media_path(top_vid, p_kind, fmt_id) and not _get_live_stream_plan(top_vid, p_kind, fmt_id):
+        _ensure_download_task(top_vid, p_kind, fmt_id)
+
+
 @app.get("/search")
 async def search_youtube(
     q: str = Query(..., min_length=1),
     limit: int = Query(8, ge=1, le=20),
+    prewarm: Optional[str] = Query(None),
+    prewarm_fmt: Optional[str] = Query(None),
 ):
     query = q.strip()
     if not query:
@@ -1761,6 +1795,7 @@ async def search_youtube(
     if cache_key in RAM_CACHE["search"]:
         ts, cached_res = RAM_CACHE["search"][cache_key]
         if time.time() - ts < 600:
+            _trigger_search_prewarm(cached_res.get("results") or [], prewarm, prewarm_fmt)
             return cached_res
         RAM_CACHE["search"].pop(cache_key, None)
 
@@ -1824,6 +1859,7 @@ async def search_youtube(
             oldest = min(RAM_CACHE["search"], key=lambda k: RAM_CACHE["search"][k][0])
             RAM_CACHE["search"].pop(oldest, None)
         RAM_CACHE["search"][cache_key] = (time.time(), payload)
+        _trigger_search_prewarm(results, prewarm, prewarm_fmt)
         return payload
 
 
@@ -2116,7 +2152,7 @@ async def download_audio(video_id: str, format_id: Optional[str] = None):
                 log(f"⚡ Zero-disk audio reused extracted URLs for {video_id}")
                 return LIVE_STREAM_SENTINEL
 
-            fmt_expr = f"{format_id}/bestaudio[ext=m4a]/bestaudio" if format_id else "bestaudio[ext=m4a]/bestaudio"
+            fmt_expr = _audio_format_expr(format_id)
             ok_probe, probe_info, probe_err = await run_ydl(
                 f"https://youtu.be/{video_id}",
                 download=False,
@@ -3249,7 +3285,7 @@ async def stream(
                 },
             )
         if type == "audio":
-            fmt_expr = f"{fmt_id}/bestaudio[ext=m4a]/bestaudio" if fmt_id else "bestaudio[ext=m4a]/bestaudio"
+            fmt_expr = _audio_format_expr(fmt_id)
         else:
             fmt_expr = _video_format_expr(fmt_id)
         local_port = int(os.getenv("PORT") or (request.scope.get("server") or (None, LISTEN_PORT))[1] or LISTEN_PORT)
