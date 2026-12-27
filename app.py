@@ -76,35 +76,36 @@ YTDLP_CACHE_DIR = os.path.join(CACHE_DIR, "ytdlp_cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 os.makedirs(YTDLP_CACHE_DIR, exist_ok=True)
 
-# Allow concurrent requests without starving 512MB Render containers.
-DOWNLOAD_WORKERS = asyncio.Semaphore(max(1, int(os.getenv("DOWNLOAD_WORKERS", "3"))))
-YTDLP_CONCURRENCY = max(1, int(os.getenv("YTDLP_CONCURRENCY", os.getenv("DOWNLOAD_WORKERS", "3"))))
+# High-concurrency async limits tuned for 512MB-1GB RAM / 1 CPU containers (20+ concurrent streams).
+DOWNLOAD_WORKERS = asyncio.Semaphore(max(1, int(os.getenv("DOWNLOAD_WORKERS", "4"))))
+YTDLP_CONCURRENCY = max(1, int(os.getenv("YTDLP_CONCURRENCY", os.getenv("DOWNLOAD_WORKERS", "4"))))
 YTDLP_SEMAPHORE = asyncio.Semaphore(YTDLP_CONCURRENCY)
-SEARCH_SEMAPHORE = asyncio.Semaphore(max(1, int(os.getenv("SEARCH_CONCURRENCY", "3"))))
-MAX_FFMPEG_STREAMS = max(1, int(os.getenv("MAX_FFMPEG_STREAMS", "3")))
+SEARCH_SEMAPHORE = asyncio.Semaphore(max(1, int(os.getenv("SEARCH_CONCURRENCY", "4"))))
+MAX_FFMPEG_STREAMS = max(1, int(os.getenv("MAX_FFMPEG_STREAMS", "4")))
 MAX_YTDLP_PIPE_STREAMS = max(1, int(os.getenv("MAX_YTDLP_PIPE_STREAMS", "2")))
 MAX_SUBPROC_STREAMS = MAX_FFMPEG_STREAMS
-MAX_PROXY_STREAMS = max(12, int(os.getenv("MAX_PROXY_STREAMS", "16")))
+MAX_PROXY_STREAMS = max(16, int(os.getenv("MAX_PROXY_STREAMS", "32")))
 FFMPEG_STREAM_SEMAPHORE = asyncio.Semaphore(MAX_FFMPEG_STREAMS)
 YTDLP_PIPE_SEMAPHORE = asyncio.Semaphore(MAX_YTDLP_PIPE_STREAMS)
 PROXY_STREAM_SEMAPHORE = asyncio.Semaphore(MAX_PROXY_STREAMS)
 ACTIVE_STREAM_SLOTS = {"proxy": 0, "ffmpeg": 0, "ytdlp_pipe": 0}
-IO_EXECUTOR = ThreadPoolExecutor(max_workers=max(20, MAX_PROXY_STREAMS + MAX_FFMPEG_STREAMS * 3))
+IO_EXECUTOR = ThreadPoolExecutor(max_workers=max(24, MAX_PROXY_STREAMS + MAX_FFMPEG_STREAMS))
 INFO_TIMEOUT = max(10, int(os.getenv("INFO_TIMEOUT", "45")))
 DOWNLOAD_TIMEOUT = max(20, int(os.getenv("DOWNLOAD_TIMEOUT", "120")))
-STREAM_WAIT_TIMEOUT = max(15, int(os.getenv("STREAM_WAIT_TIMEOUT", "85")))
-MAX_CACHE_MB = max(50, int(os.getenv("MAX_CACHE_MB", "250")))
+STREAM_WAIT_TIMEOUT = max(15, int(os.getenv("STREAM_WAIT_TIMEOUT", "95")))
+MAX_CACHE_MB = max(50, int(os.getenv("MAX_CACHE_MB", "180")))
 MAX_DISK_FILE_MB = max(30, int(os.getenv("MAX_DISK_FILE_MB", "120")))
 MAX_DISK_DURATION_SEC = max(120, int(os.getenv("MAX_DISK_DURATION_SEC", "1200")))
-MAX_DISK_USAGE_PCT = float(os.getenv("MAX_DISK_USAGE_PCT", "78"))
-DISK_TRIM_TO_PCT = float(os.getenv("DISK_TRIM_TO_PCT", "65"))
+MAX_DISK_USAGE_PCT = float(os.getenv("MAX_DISK_USAGE_PCT", "75"))
+DISK_TRIM_TO_PCT = float(os.getenv("DISK_TRIM_TO_PCT", "55"))
+RAM_TRIM_MB = float(os.getenv("RAM_TRIM_MB", "380"))
 HIGH_LOAD_CPU = float(os.getenv("HIGH_LOAD_CPU", "1.6"))
 _STORAGE_STATS = {"auto_cleared_files": 0, "auto_cleared_mb": 0.0, "last_cleared_at": 0.0}
 VIDEO_ZERO_DISK = os.getenv("VIDEO_ZERO_DISK", "1") == "1"
 ZERO_DISK = os.getenv("ZERO_DISK", "1") == "1"
 AUDIO_ZERO_DISK = os.getenv("AUDIO_ZERO_DISK", "1" if ZERO_DISK else "0") == "1"
 LISTEN_PORT = int(os.getenv("PORT", "10000"))
-MAX_INFO_CACHE = 200
+MAX_INFO_CACHE = 400
 JS_RUNTIMES = os.getenv("YTDLP_JS_RUNTIMES", "node,deno")
 URL_CACHE_TTL = 14400  # 4 hours
 
@@ -1062,23 +1063,39 @@ def _safe_loadavg1() -> float:
     return 0.0
 
 
+def _get_process_rss_mb() -> float:
+    try:
+        if os.path.isfile("/proc/self/statm"):
+            with open("/proc/self/statm", "r", encoding="utf-8") as f:
+                parts = f.read().split()
+            if len(parts) >= 2:
+                pages = int(parts[1])
+                page_sz = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+                return round((pages * page_sz) / (1024 * 1024), 1)
+    except Exception:
+        pass
+    return 0.0
+
+
 def _get_load_state() -> dict:
-    """Assess server load to lower VC/stream video quality before audio cuts out."""
+    """Assess server load & RAM to lower VC/stream video quality before audio cuts out."""
     ffmpeg_n = ACTIVE_STREAM_SLOTS.get("ffmpeg", 0)
     pipe_n = ACTIVE_STREAM_SLOTS.get("ytdlp_pipe", 0)
     proxy_n = ACTIVE_STREAM_SLOTS.get("proxy", 0)
     inflight_n = len(PREWARM_TASKS)
     cpu_load = _safe_loadavg1()
+    rss_mb = _get_process_rss_mb()
 
     if (
         ffmpeg_n >= max(2, MAX_FFMPEG_STREAMS - 1)
-        or proxy_n >= max(10, int(MAX_PROXY_STREAMS * 0.7))
-        or inflight_n >= 4
+        or proxy_n >= max(16, int(MAX_PROXY_STREAMS * 0.7))
+        or inflight_n >= 6
+        or (rss_mb >= RAM_TRIM_MB)
         or (cpu_load >= HIGH_LOAD_CPU and (ffmpeg_n + pipe_n) >= 1)
     ):
         level = "high"
         auto_cap = "360p"
-    elif (ffmpeg_n >= 1 and inflight_n >= 2) or proxy_n >= max(6, int(MAX_PROXY_STREAMS * 0.45)):
+    elif (ffmpeg_n >= 1 and inflight_n >= 3) or proxy_n >= max(10, int(MAX_PROXY_STREAMS * 0.45)):
         level = "elevated"
         auto_cap = "480p"
     else:
@@ -1089,6 +1106,7 @@ def _get_load_state() -> dict:
         "level": level,
         "auto_video_cap": auto_cap,
         "cpu_load1": cpu_load,
+        "rss_mb": rss_mb,
         "inflight_tasks": inflight_n,
         "active_slots": dict(ACTIVE_STREAM_SLOTS),
     }
@@ -1190,7 +1208,13 @@ def enforce_cache_limit(protect_path: Optional[str] = None):
     if total_bytes <= cache_trigger_bytes and not high_disk and not low_free:
         return
 
-    entries.sort(key=lambda item: item[0])
+    # Intelligent eviction: clear temp leftovers & large unused media first, then oldest JSON.
+    def _evict_priority(item):
+        mtime, size, path = item
+        is_media = 0 if (path.endswith(("_temp", ".mp4", ".mkv", ".webm", ".m4a")) or "_temp" in path) else 1
+        return (is_media, mtime, -size)
+
+    entries.sort(key=_evict_priority)
     freed_now = 0
     cleared_cnt = 0
     for _, size, path in entries:
@@ -1232,12 +1256,30 @@ def enforce_cache_limit(protect_path: Optional[str] = None):
             pass
 
 
+def _trim_ram_caches_if_needed():
+    rss_mb = _get_process_rss_mb()
+    if rss_mb and rss_mb >= RAM_TRIM_MB:
+        for bucket in ("search", "details", "info", "live_streams", "urls"):
+            store = RAM_CACHE.get(bucket) or {}
+            if len(store) > 40:
+                oldest = sorted(store.items(), key=lambda kv: kv[1][0])[: len(store) // 2]
+                for k, _ in oldest:
+                    store.pop(k, None)
+        cleanup_tokens()
+        gc.collect()
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+
 async def _storage_janitor_loop():
-    """Periodically enforce <80% disk usage so container storage never fills up."""
+    """Periodically enforce <75% cache/disk usage and trim RAM on 512MB-1GB containers."""
     while True:
         try:
-            await asyncio.sleep(60)
+            await asyncio.sleep(30)
             enforce_cache_limit()
+            _trim_ram_caches_if_needed()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1703,6 +1745,9 @@ def _format_quality_lists(info_data: dict):
 # SEARCH
 # =========================================================
 
+ACTIVE_SEARCH_LOCKS = {}
+
+
 @app.get("/search")
 async def search_youtube(
     q: str = Query(..., min_length=1),
@@ -1719,56 +1764,67 @@ async def search_youtube(
             return cached_res
         RAM_CACHE["search"].pop(cache_key, None)
 
-    log(f"🔎 Search request: {query[:60]} (limit={limit})")
-    loop = asyncio.get_running_loop()
-    async with SEARCH_SEMAPHORE:
-        try:
-            data = await asyncio.wait_for(
-                loop.run_in_executor(
-                    IO_EXECUTOR,
-                    _search_extract_sync,
-                    f"ytsearch{limit}:{query}",
-                ),
-                timeout=INFO_TIMEOUT,
-            )
-            ok, err = True, ""
-        except Exception as exc:
-            ok, data, err = False, None, str(exc)
+    if len(ACTIVE_SEARCH_LOCKS) > 400:
+        for k in [k for k, v in ACTIVE_SEARCH_LOCKS.items() if not v.locked()]:
+            ACTIVE_SEARCH_LOCKS.pop(k, None)
+    s_lock = ACTIVE_SEARCH_LOCKS.setdefault(cache_key, asyncio.Lock())
+    async with s_lock:
+        if cache_key in RAM_CACHE["search"]:
+            ts, cached_res = RAM_CACHE["search"][cache_key]
+            if time.time() - ts < 600:
+                return cached_res
+            RAM_CACHE["search"].pop(cache_key, None)
 
-    if not ok or not data:
-        log(f"❌ Search failed: {err[:200]}")
-        return {"success": False, "query": query, "results": [], "error": "Search failed"}
+        log(f"🔎 Search request: {query[:60]} (limit={limit})")
+        loop = asyncio.get_running_loop()
+        async with SEARCH_SEMAPHORE:
+            try:
+                data = await asyncio.wait_for(
+                    loop.run_in_executor(
+                        IO_EXECUTOR,
+                        _search_extract_sync,
+                        f"ytsearch{limit}:{query}",
+                    ),
+                    timeout=INFO_TIMEOUT,
+                )
+                ok, err = True, ""
+            except Exception as exc:
+                ok, data, err = False, None, str(exc)
 
-    results = []
-    for entry in (data.get("entries") or []):
-        vid = entry.get("id") or extract_video_id(entry.get("url") or "")
-        if not vid or not VIDEO_ID_RE.match(vid):
-            continue
-        dur = entry.get("duration") or 0
-        thumbs = entry.get("thumbnails") or []
-        thumb = entry.get("thumbnail") or (thumbs[-1].get("url") if thumbs else "") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
-        results.append({
-            "video_id": vid,
-            "title": entry.get("title") or "Unknown",
-            "channel": entry.get("channel") or entry.get("uploader") or "Unknown",
-            "duration": format_duration(dur),
-            "duration_seconds": dur,
-            "views": entry.get("view_count") or 0,
-            "thumbnail": thumb,
-            "url": f"https://youtu.be/{vid}",
-        })
+        if not ok or not data:
+            log(f"❌ Search failed: {err[:200]}")
+            return {"success": False, "query": query, "results": [], "error": "Search failed"}
 
-    payload = {
-        "success": True,
-        "query": query,
-        "count": len(results),
-        "results": results,
-    }
-    if len(RAM_CACHE["search"]) >= 100:
-        oldest = min(RAM_CACHE["search"], key=lambda k: RAM_CACHE["search"][k][0])
-        RAM_CACHE["search"].pop(oldest, None)
-    RAM_CACHE["search"][cache_key] = (time.time(), payload)
-    return payload
+        results = []
+        for entry in (data.get("entries") or []):
+            vid = entry.get("id") or extract_video_id(entry.get("url") or "")
+            if not vid or not VIDEO_ID_RE.match(vid):
+                continue
+            dur = entry.get("duration") or 0
+            thumbs = entry.get("thumbnails") or []
+            thumb = entry.get("thumbnail") or (thumbs[-1].get("url") if thumbs else "") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+            results.append({
+                "video_id": vid,
+                "title": entry.get("title") or "Unknown",
+                "channel": entry.get("channel") or entry.get("uploader") or "Unknown",
+                "duration": format_duration(dur),
+                "duration_seconds": dur,
+                "views": entry.get("view_count") or 0,
+                "thumbnail": thumb,
+                "url": f"https://youtu.be/{vid}",
+            })
+
+        payload = {
+            "success": True,
+            "query": query,
+            "count": len(results),
+            "results": results,
+        }
+        if len(RAM_CACHE["search"]) >= 250:
+            oldest = min(RAM_CACHE["search"], key=lambda k: RAM_CACHE["search"][k][0])
+            RAM_CACHE["search"].pop(oldest, None)
+        RAM_CACHE["search"][cache_key] = (time.time(), payload)
+        return payload
 
 
 # =========================================================
