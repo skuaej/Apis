@@ -8,6 +8,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 import asyncio
 import ctypes
 import gc
+import hashlib
 import os
 import time
 import shutil
@@ -16,6 +17,7 @@ import glob
 import secrets
 import json
 import sys
+import urllib.parse
 import urllib.request
 import requests
 from typing import Dict, Optional
@@ -137,31 +139,556 @@ YTDLP_JS_RUNTIMES_MAP = {
 }
 
 
-def resolve_cookies_file() -> Optional[str]:
-    """Find the first readable, non-empty cookies file across Render and repo paths."""
-    candidates = [
-        os.getenv("COOKIES_FILE"),
-        "/etc/secrets/cookies.txt",
-        os.path.join(APP_DIR, "cookies.txt"),
-        os.path.join(BASE_DIR, "cookies.txt"),
-    ]
-    for path in candidates:
-        if path and os.path.isfile(path) and os.path.getsize(path) > 0:
-            return path
-    return None
+COOKIES_DIR = os.getenv("COOKIES_DIR", os.path.join(APP_DIR, "cookies"))
+PROXIES_DIR = os.getenv("PROXIES_DIR", os.path.join(APP_DIR, "proxies"))
+os.makedirs(COOKIES_DIR, exist_ok=True)
+os.makedirs(PROXIES_DIR, exist_ok=True)
+COOLDOWN_SEC = max(30, int(os.getenv("POOL_COOLDOWN_SEC", "180")))
+DEAD_RETRY_SEC = max(120, int(os.getenv("POOL_DEAD_RETRY_SEC", "600")))
+PROXY_DIRECT_FALLBACK = os.getenv("PROXY_DIRECT_FALLBACK", "1") == "1"
 
-
+_POOL_LOCK = threading.Lock()
+_POOL = {
+    "cookies": [],
+    "proxies": [],
+    "pair_index": 0,
+    "active_cookie_id": None,
+    "active_proxy_id": None,
+    "last_rotation": None,
+}
 MASTER_COOKIES: Optional[str] = None
-_resolved_cookies = resolve_cookies_file()
-if _resolved_cookies:
+ACTIVE_PROXY_URL: Optional[str] = None
+
+
+def _natural_key(name: str):
+    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", name or "")]
+
+
+def _mask_proxy(url: str) -> str:
     try:
+        u = urllib.parse.urlparse(url)
+        if u.password:
+            auth = f"{u.username or ''}:****@"
+            host = u.hostname or ""
+            port = f":{u.port}" if u.port else ""
+            return f"{u.scheme}://{auth}{host}{port}"
+    except Exception:
+        pass
+    return url
+
+
+def _normalize_proxy_line(line: str) -> Optional[str]:
+    raw = (line or "").strip()
+    if not raw or raw.startswith("#"):
+        return None
+    if "://" in raw:
+        return raw
+    parts = raw.split(":")
+    if len(parts) == 4:
+        host, port, user, pwd = parts
+        return f"http://{user}:{pwd}@{host}:{port}"
+    if len(parts) == 2 and parts[1].isdigit():
+        return f"http://{raw}"
+    return f"http://{raw}"
+
+
+def _parse_cookie_meta(path: str) -> dict:
+    cookie_lines = []
+    domains = set()
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            raw_text = f.read()
+        raw_sha = hashlib.sha256(raw_text.encode("utf-8", "ignore")).hexdigest()
+        for ln in raw_text.splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            if s.startswith("#") and not s.startswith("#HttpOnly_"):
+                continue
+            cols = s.split("\t")
+            if len(cols) >= 6:
+                cookie_lines.append(s)
+                dom = cols[0].replace("#HttpOnly_", "").lstrip(".")
+                if dom:
+                    domains.add(dom)
+    except Exception:
+        raw_text = ""
+        raw_sha = ""
+    usable = len(cookie_lines) > 0
+    preview_lines = []
+    for ln in cookie_lines[:15]:
+        cols = ln.split("\t")
+        cname = cols[5] if len(cols) > 5 else ""
+        cval = cols[6] if len(cols) > 6 else ""
+        cdom = cols[0]
+        masked_v = (cval[:4] + "..." + cval[-4:]) if len(cval) > 10 else ("***" if cval else "")
+        preview_lines.append(f"{cdom}\t{cname}={masked_v}")
+    return {
+        "usable": usable,
+        "cookie_count": len(cookie_lines),
+        "domains": sorted(domains),
+        "sha256": raw_sha,
+        "preview": "\n".join(preview_lines) if usable else "(empty or placeholder file)",
+        "value": raw_text.strip()[:4000] if usable else (raw_text.strip()[:500] or "(empty)"),
+    }
+
+
+def _discover_cookie_files() -> list:
+    candidates = []
+    for folder in (COOKIES_DIR, os.path.join(BASE_DIR, "cookies")):
+        if os.path.isdir(folder):
+            for fn in sorted(os.listdir(folder), key=_natural_key):
+                if fn.lower().endswith(".txt"):
+                    candidates.append(os.path.join(folder, fn))
+    for folder in (APP_DIR, BASE_DIR):
+        if os.path.isdir(folder):
+            for fn in sorted(os.listdir(folder), key=_natural_key):
+                if re.fullmatch(r"cookies\d*\.txt", fn.lower()):
+                    candidates.append(os.path.join(folder, fn))
+    for extra in (os.getenv("COOKIES_FILE"), "/etc/secrets/cookies.txt"):
+        if extra and os.path.isfile(extra):
+            candidates.append(extra)
+
+    seen_abs = set()
+    seen_usable_sha = set()
+    entries = []
+    for path in candidates:
+        ap = os.path.abspath(path)
+        if ap in seen_abs or not os.path.isfile(ap):
+            continue
+        seen_abs.add(ap)
+        meta = _parse_cookie_meta(ap)
+        # Avoid counting root cookies.txt twice when cookies/cookies1.txt has identical bytes.
+        if meta["usable"] and meta["sha256"] in seen_usable_sha:
+            continue
+        if meta["usable"]:
+            seen_usable_sha.add(meta["sha256"])
+        name = os.path.basename(ap)
+        cid = f"cookie:{len(entries)}:{name}"
+        entries.append({
+            "id": cid,
+            "name": name,
+            "path": ap,
+            "filesize": os.path.getsize(ap),
+            "usable": meta["usable"],
+            "status": "standby" if meta["usable"] else "empty",
+            "cookie_count": meta["cookie_count"],
+            "domains": meta["domains"],
+            "sha256": meta["sha256"],
+            "preview": meta["preview"],
+            "value": meta["value"],
+            "success_count": 0,
+            "fail_count": 0,
+            "consecutive_fails": 0,
+            "cooldown_until": 0.0,
+            "dead_at": 0.0,
+            "last_used_at": 0.0,
+            "last_error": "",
+        })
+    return entries
+
+
+def _discover_proxy_files() -> list:
+    candidates = []
+    for folder in (PROXIES_DIR, os.path.join(BASE_DIR, "proxies")):
+        if os.path.isdir(folder):
+            for fn in sorted(os.listdir(folder), key=_natural_key):
+                if fn.lower().endswith(".txt"):
+                    candidates.append(os.path.join(folder, fn))
+    for folder in (APP_DIR, BASE_DIR):
+        if os.path.isdir(folder):
+            for fn in sorted(os.listdir(folder), key=_natural_key):
+                if re.fullmatch(r"prox(?:y|ies)\d*\.txt", fn.lower()):
+                    candidates.append(os.path.join(folder, fn))
+    for extra in (os.getenv("PROXY_FILE"), os.getenv("PROXIES_FILE")):
+        if extra and os.path.isfile(extra):
+            candidates.append(extra)
+
+    seen_abs = set()
+    entries = []
+    for path in candidates:
+        ap = os.path.abspath(path)
+        if ap in seen_abs or not os.path.isfile(ap):
+            continue
+        seen_abs.add(ap)
+        name = os.path.basename(ap)
+        lines = []
+        raw_text = ""
+        try:
+            with open(ap, "r", encoding="utf-8", errors="ignore") as f:
+                raw_text = f.read()
+            for ln in raw_text.splitlines():
+                norm = _normalize_proxy_line(ln)
+                if norm:
+                    lines.append(norm)
+        except Exception:
+            pass
+        if not lines:
+            entries.append({
+                "id": f"proxy:{len(entries)}:{name}",
+                "name": name,
+                "path": ap,
+                "usable": False,
+                "status": "empty",
+                "value": raw_text.strip()[:300] or "(empty)",
+                "masked_value": "(empty)",
+                "success_count": 0,
+                "fail_count": 0,
+                "consecutive_fails": 0,
+                "cooldown_until": 0.0,
+                "dead_at": 0.0,
+                "last_used_at": 0.0,
+                "last_error": "",
+            })
+        else:
+            for idx, pval in enumerate(lines, 1):
+                label = name if len(lines) == 1 else f"{name}#{idx}"
+                entries.append({
+                    "id": f"proxy:{len(entries)}:{label}",
+                    "name": label,
+                    "path": ap,
+                    "usable": True,
+                    "status": "standby",
+                    "value": pval,
+                    "masked_value": _mask_proxy(pval),
+                    "success_count": 0,
+                    "fail_count": 0,
+                    "consecutive_fails": 0,
+                    "cooldown_until": 0.0,
+                    "dead_at": 0.0,
+                    "last_used_at": 0.0,
+                    "last_error": "",
+                })
+    return entries
+
+
+def _reload_pool_unlocked(preserve_stats: bool = True):
+    old_c = {e["path"]: e for e in _POOL["cookies"]} if preserve_stats else {}
+    old_p = {(e["path"], e["value"]): e for e in _POOL["proxies"]} if preserve_stats else {}
+    new_c = _discover_cookie_files()
+    new_p = _discover_proxy_files()
+    if preserve_stats:
+        for e in new_c:
+            prev = old_c.get(e["path"])
+            if prev and prev.get("sha256") == e.get("sha256") and e["usable"]:
+                for k in ("status", "success_count", "fail_count", "consecutive_fails", "cooldown_until", "dead_at", "last_used_at", "last_error"):
+                    e[k] = prev[k]
+        for e in new_p:
+            prev = old_p.get((e["path"], e["value"]))
+            if prev and e["usable"]:
+                for k in ("status", "success_count", "fail_count", "consecutive_fails", "cooldown_until", "dead_at", "last_used_at", "last_error"):
+                    e[k] = prev[k]
+    _POOL["cookies"] = new_c
+    _POOL["proxies"] = new_p
+    _select_pair_unlocked(0 if not preserve_stats else _POOL["pair_index"])
+
+
+def _recover_expired_unlocked(now: float) -> bool:
+    recovered = False
+    for lst in (_POOL["cookies"], _POOL["proxies"]):
+        for e in lst:
+            if not e["usable"]:
+                continue
+            if e["status"] == "cooldown" and e["cooldown_until"] and now >= e["cooldown_until"]:
+                e["status"] = "standby"
+                e["cooldown_until"] = 0.0
+                recovered = True
+            elif e["status"] == "dead" and e["dead_at"] and (now - e["dead_at"]) >= DEAD_RETRY_SEC:
+                e["status"] = "standby"
+                e["dead_at"] = 0.0
+                e["consecutive_fails"] = 0
+                recovered = True
+    return recovered
+
+
+def _sync_master_cookie_unlocked(cookie_entry: Optional[dict], proxy_entry: Optional[dict]):
+    global MASTER_COOKIES, ACTIVE_PROXY_URL
+    if cookie_entry and os.path.isfile(cookie_entry["path"]):
         _master_path = os.path.join(CACHE_DIR, "master_cookies.txt")
-        if os.path.abspath(_resolved_cookies) != os.path.abspath(_master_path):
-            shutil.copy2(_resolved_cookies, _master_path)
-        MASTER_COOKIES = _master_path
-        log(f"🍪 Cookies loaded from {_resolved_cookies}")
-    except Exception as e:
-        log(f"⚠️ Cookies could not be copied: {e}")
+        try:
+            shutil.copy2(cookie_entry["path"], _master_path)
+            MASTER_COOKIES = _master_path
+        except Exception as e:
+            log(f"⚠️ Cookies copy failed ({cookie_entry['name']}): {e}")
+            MASTER_COOKIES = cookie_entry["path"]
+        _POOL["active_cookie_id"] = cookie_entry["id"]
+    else:
+        MASTER_COOKIES = None
+        _POOL["active_cookie_id"] = None
+
+    if proxy_entry and proxy_entry.get("usable"):
+        ACTIVE_PROXY_URL = proxy_entry["value"]
+        _POOL["active_proxy_id"] = proxy_entry["id"]
+    else:
+        ACTIVE_PROXY_URL = None
+        _POOL["active_proxy_id"] = None
+
+
+def _select_pair_unlocked(target_index: int = 0) -> tuple[Optional[dict], Optional[dict]]:
+    now = time.time()
+    _recover_expired_unlocked(now)
+    usable_c = [c for c in _POOL["cookies"] if c["usable"]]
+    usable_p = [p for p in _POOL["proxies"] if p["usable"]]
+
+    chosen_p = None
+    chosen_c = None
+
+    if usable_p:
+        healthy_p = [p for p in usable_p if p["status"] in ("standby", "active")]
+        if not healthy_p:
+            # Wrap back to first: revive cooled-down proxies; if all permanently dead and direct fallback allowed, go direct.
+            cooled = [p for p in usable_p if p["status"] == "cooldown"]
+            if cooled:
+                for p in cooled:
+                    p["status"] = "standby"
+                    p["cooldown_until"] = 0.0
+                healthy_p = [p for p in usable_p if p["status"] == "standby"]
+                target_index = 0
+        if healthy_p:
+            idx = target_index % len(healthy_p)
+            chosen_p = healthy_p[idx]
+            slot = usable_p.index(chosen_p)
+            _POOL["pair_index"] = slot
+            if usable_c:
+                # Pair proxy[slot] with cookies[slot % len(usable_c)] when healthy.
+                pref_c = usable_c[slot % len(usable_c)]
+                if pref_c["status"] in ("standby", "active"):
+                    chosen_c = pref_c
+                else:
+                    healthy_c = [c for c in usable_c if c["status"] in ("standby", "active")]
+                    if not healthy_c:
+                        for c in usable_c:
+                            if c["status"] == "cooldown":
+                                c["status"] = "standby"
+                                c["cooldown_until"] = 0.0
+                        healthy_c = [c for c in usable_c if c["status"] in ("standby", "active")]
+                    chosen_c = healthy_c[slot % len(healthy_c)] if healthy_c else None
+        elif PROXY_DIRECT_FALLBACK and usable_c:
+            chosen_p = None
+    if chosen_p is None and usable_c:
+        healthy_c = [c for c in usable_c if c["status"] in ("standby", "active")]
+        if not healthy_c:
+            for c in usable_c:
+                if c["status"] == "cooldown":
+                    c["status"] = "standby"
+                    c["cooldown_until"] = 0.0
+            healthy_c = [c for c in usable_c if c["status"] in ("standby", "active")]
+            target_index = 0
+        if not healthy_c:
+            # Last resort wrap back to first cookie if all marked dead
+            for c in usable_c:
+                c["status"] = "standby"
+                c["dead_at"] = 0.0
+                c["consecutive_fails"] = 0
+            healthy_c = usable_c
+            target_index = 0
+        idx = target_index % len(healthy_c)
+        chosen_c = healthy_c[idx]
+        _POOL["pair_index"] = usable_c.index(chosen_c)
+
+    for c in _POOL["cookies"]:
+        if c["usable"] and c["status"] == "active":
+            c["status"] = "standby"
+    for p in _POOL["proxies"]:
+        if p["usable"] and p["status"] == "active":
+            p["status"] = "standby"
+    if chosen_c:
+        chosen_c["status"] = "active"
+    if chosen_p:
+        chosen_p["status"] = "active"
+
+    _sync_master_cookie_unlocked(chosen_c, chosen_p)
+    return chosen_c, chosen_p
+
+
+def _classify_ydl_error(err: str) -> tuple[bool, bool, bool]:
+    """Return (is_rate_or_cookie, is_proxy_err, is_permanent_cookie_dead)."""
+    low = (err or "").lower()
+    proxy_err = any(k in low for k in (
+        "proxy", "407", "tunnel connection failed", "socks",
+        "connection refused", "cannot connect to proxy", "network is unreachable",
+    ))
+    perm_cookie = any(k in low for k in (
+        "cookies are no longer valid", "account has been terminated", "login_required",
+    ))
+    rate_or_cookie = perm_cookie or any(k in low for k in (
+        "429", "too many requests", "sign in to confirm", "not a bot",
+        "http error 403", "bot", "rate limit",
+    ))
+    return rate_or_cookie, proxy_err, perm_cookie
+
+
+def _mark_pair_result(cookie_id: Optional[str], proxy_id: Optional[str], ok: bool, err: str = "") -> bool:
+    """Update health stats and rotate to next slot (wrapping back to first) when needed. Returns True if rotated."""
+    global _FAST_YDL
+    now = time.time()
+    with _POOL_LOCK:
+        c_obj = next((c for c in _POOL["cookies"] if c["id"] == cookie_id), None)
+        p_obj = next((p for p in _POOL["proxies"] if p["id"] == proxy_id), None)
+        if ok:
+            if c_obj:
+                c_obj["success_count"] += 1
+                c_obj["consecutive_fails"] = 0
+                c_obj["last_used_at"] = now
+                c_obj["last_error"] = ""
+            if p_obj:
+                p_obj["success_count"] += 1
+                p_obj["consecutive_fails"] = 0
+                p_obj["last_used_at"] = now
+                p_obj["last_error"] = ""
+            return False
+
+        rate_err, proxy_err, perm_cookie = _classify_ydl_error(err)
+        if not (rate_err or proxy_err):
+            return False
+
+        if proxy_err and p_obj:
+            p_obj["fail_count"] += 1
+            p_obj["consecutive_fails"] += 1
+            p_obj["last_error"] = err[:180]
+            p_obj["last_used_at"] = now
+            if p_obj["consecutive_fails"] >= 2:
+                p_obj["status"] = "dead"
+                p_obj["dead_at"] = now
+            else:
+                p_obj["status"] = "cooldown"
+                p_obj["cooldown_until"] = now + COOLDOWN_SEC
+
+        if rate_err and c_obj:
+            c_obj["fail_count"] += 1
+            c_obj["consecutive_fails"] += 1
+            c_obj["last_error"] = err[:180]
+            c_obj["last_used_at"] = now
+            if perm_cookie or c_obj["consecutive_fails"] >= 3:
+                c_obj["status"] = "dead"
+                c_obj["dead_at"] = now
+            else:
+                c_obj["status"] = "cooldown"
+                c_obj["cooldown_until"] = now + COOLDOWN_SEC
+
+        prev_c = c_obj["name"] if c_obj else "none"
+        prev_p = p_obj["name"] if p_obj else "direct"
+        next_idx = _POOL["pair_index"] + 1
+        new_c, new_p = _select_pair_unlocked(next_idx)
+        _FAST_YDL = None
+        _POOL["last_rotation"] = {
+            "at": now,
+            "reason": err[:140],
+            "from": f"{prev_c}+{prev_p}",
+            "to": f"{new_c['name'] if new_c else 'none'}+{new_p['name'] if new_p else 'direct'}",
+        }
+        log(f"🔄 Pool rotated: {_POOL['last_rotation']['from']} -> {_POOL['last_rotation']['to']} ({err[:80]})")
+        return True
+
+
+def _current_pair_snapshot() -> tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+    """Return (cookie_id, cookie_name, proxy_id, proxy_url)."""
+    with _POOL_LOCK:
+        c_obj, p_obj = _select_pair_unlocked(_POOL["pair_index"])
+        return (
+            c_obj["id"] if c_obj else None,
+            c_obj["name"] if c_obj else None,
+            p_obj["id"] if p_obj else None,
+            p_obj["value"] if p_obj else None,
+        )
+
+
+def _pool_status_payload() -> dict:
+    now = time.time()
+    with _POOL_LOCK:
+        _recover_expired_unlocked(now)
+        usable_c = [c for c in _POOL["cookies"] if c["usable"]]
+        usable_p = [p for p in _POOL["proxies"] if p["usable"]]
+        act_c = next((c for c in _POOL["cookies"] if c["id"] == _POOL["active_cookie_id"]), None)
+        act_p = next((p for p in _POOL["proxies"] if p["id"] == _POOL["active_proxy_id"]), None)
+
+        cookies_out = []
+        for idx, c in enumerate(_POOL["cookies"]):
+            paired = None
+            if c["usable"] and usable_p and c in usable_c:
+                c_pos = usable_c.index(c)
+                if c_pos < len(usable_p):
+                    paired = usable_p[c_pos]["name"]
+            rem = max(0, int(c["cooldown_until"] - now)) if c["status"] == "cooldown" else 0
+            cookies_out.append({
+                "id": c["id"],
+                "name": c["name"],
+                "path": c["path"],
+                "status": c["status"],
+                "usable": c["usable"],
+                "is_current": c["id"] == _POOL["active_cookie_id"],
+                "cookie_count": c["cookie_count"],
+                "domains": c["domains"],
+                "filesize": c["filesize"],
+                "success_count": c["success_count"],
+                "fail_count": c["fail_count"],
+                "consecutive_fails": c["consecutive_fails"],
+                "cooldown_remaining": rem,
+                "last_error": c["last_error"],
+                "paired_with": paired or ("direct" if c["usable"] else None),
+                "preview": c["preview"],
+                "value": c["value"],
+            })
+
+        proxies_out = []
+        for p in _POOL["proxies"]:
+            paired = None
+            if p["usable"] and usable_c and p in usable_p:
+                p_pos = usable_p.index(p)
+                paired = usable_c[p_pos % len(usable_c)]["name"]
+            rem = max(0, int(p["cooldown_until"] - now)) if p["status"] == "cooldown" else 0
+            proxies_out.append({
+                "id": p["id"],
+                "name": p["name"],
+                "path": p["path"],
+                "status": p["status"],
+                "usable": p["usable"],
+                "is_current": p["id"] == _POOL["active_proxy_id"],
+                "value": p["value"],
+                "masked_value": p["masked_value"],
+                "success_count": p["success_count"],
+                "fail_count": p["fail_count"],
+                "consecutive_fails": p["consecutive_fails"],
+                "cooldown_remaining": rem,
+                "last_error": p["last_error"],
+                "paired_with": paired,
+            })
+
+        return {
+            "status": "ok",
+            "mode": "paired-proxy-cookie" if usable_p else "direct-multi-cookie",
+            "cookies_dir": COOKIES_DIR,
+            "proxies_dir": PROXIES_DIR,
+            "total_cookies": len(_POOL["cookies"]),
+            "usable_cookies": len(usable_c),
+            "active_cookies": sum(1 for c in _POOL["cookies"] if c["status"] in ("active", "standby")),
+            "cooldown_cookies": sum(1 for c in _POOL["cookies"] if c["status"] == "cooldown"),
+            "dead_cookies": sum(1 for c in _POOL["cookies"] if c["status"] == "dead"),
+            "empty_cookies": sum(1 for c in _POOL["cookies"] if c["status"] == "empty"),
+            "total_proxies": len(_POOL["proxies"]),
+            "usable_proxies": len(usable_p),
+            "active_proxies": sum(1 for p in _POOL["proxies"] if p["status"] in ("active", "standby")),
+            "cooldown_proxies": sum(1 for p in _POOL["proxies"] if p["status"] == "cooldown"),
+            "dead_proxies": sum(1 for p in _POOL["proxies"] if p["status"] == "dead"),
+            "empty_proxies": sum(1 for p in _POOL["proxies"] if p["status"] == "empty"),
+            "current": {
+                "slot": _POOL["pair_index"],
+                "cookie": act_c["name"] if act_c else None,
+                "cookie_id": act_c["id"] if act_c else None,
+                "proxy": act_p["name"] if act_p else "direct",
+                "proxy_id": act_p["id"] if act_p else None,
+                "proxy_value": act_p["value"] if act_p else None,
+            },
+            "last_rotation": _POOL["last_rotation"],
+            "cookies": cookies_out,
+            "proxies": proxies_out,
+        }
+
+
+with _POOL_LOCK:
+    _reload_pool_unlocked(preserve_stats=False)
+if MASTER_COOKIES:
+    log(f"🍪 Active pool initialized: cookie={_POOL['active_cookie_id']} proxy={_POOL['active_proxy_id'] or 'direct'}")
 
 
 @contextmanager
@@ -328,6 +855,8 @@ def _build_ydl_opts(
     }
     if cookie_file:
         opts["cookiefile"] = cookie_file
+    if ACTIVE_PROXY_URL:
+        opts["proxy"] = ACTIVE_PROXY_URL
     if fast_client:
         opts["extractor_args"] = {"youtube": {"player_client": ["tv_downgraded"]}}
     if remote_ejs:
@@ -445,53 +974,67 @@ async def run_ydl(
     extra_opts: Optional[dict] = None,
     timeout: int = INFO_TIMEOUT,
 ):
-    """Run yt-dlp with single-client fast path first, falling back to full clients/EJS."""
+    """Run yt-dlp with active (cookie, proxy) pair, auto-rotating on rate-limit or proxy failures."""
     last_error = ""
     skip_fast = bool(extra_opts and (extra_opts.get("extract_flat") or extra_opts.get("extractor_args")))
-    attempts = [(False, False), (False, True)] if skip_fast else [(True, False), (False, False), (False, True)]
+    max_rotations = max(1, min(4, max(len(_POOL["cookies"]), len(_POOL["proxies"]), 1)))
     async with YTDLP_SEMAPHORE:
-        for fast_client, remote_ejs in attempts:
-            t_try = time.perf_counter()
-            try:
-                info = await asyncio.wait_for(
-                    asyncio.to_thread(_extract_sync, url, extra_opts, remote_ejs, fast_client, download),
-                    timeout=timeout,
-                )
-                LAST_YDL_TRACE.append({
-                    "fast": fast_client,
-                    "remote": remote_ejs,
-                    "dl": download,
-                    "ok": True,
-                    "sec": round(time.perf_counter() - t_try, 2),
-                })
-                if len(LAST_YDL_TRACE) > 10:
-                    del LAST_YDL_TRACE[:-10]
-                return True, info, ""
-            except asyncio.TimeoutError:
-                LAST_YDL_TRACE.append({
-                    "fast": fast_client,
-                    "remote": remote_ejs,
-                    "dl": download,
-                    "ok": False,
-                    "sec": round(time.perf_counter() - t_try, 2),
-                    "err": "timeout",
-                })
-                if len(LAST_YDL_TRACE) > 10:
-                    del LAST_YDL_TRACE[:-10]
-                return False, None, f"Timed out after {timeout}s"
-            except Exception as exc:
-                last_error = str(exc)
-                LAST_YDL_TRACE.append({
-                    "fast": fast_client,
-                    "remote": remote_ejs,
-                    "dl": download,
-                    "ok": False,
-                    "sec": round(time.perf_counter() - t_try, 2),
-                    "err": last_error[:120],
-                })
-                if len(LAST_YDL_TRACE) > 10:
-                    del LAST_YDL_TRACE[:-10]
-                log(f"⚠️ yt-dlp attempt (fast={fast_client}, remote={remote_ejs}) failed: {last_error[:140]}")
+        for rot in range(max_rotations):
+            cookie_id, _, proxy_id, _ = _current_pair_snapshot()
+            attempts = [(False, False), (False, True)] if skip_fast else [(True, False), (False, False), (False, True)]
+            rotated = False
+            for fast_client, remote_ejs in attempts:
+                t_try = time.perf_counter()
+                try:
+                    info = await asyncio.wait_for(
+                        asyncio.to_thread(_extract_sync, url, extra_opts, remote_ejs, fast_client, download),
+                        timeout=timeout,
+                    )
+                    _mark_pair_result(cookie_id, proxy_id, True)
+                    LAST_YDL_TRACE.append({
+                        "fast": fast_client,
+                        "remote": remote_ejs,
+                        "dl": download,
+                        "ok": True,
+                        "sec": round(time.perf_counter() - t_try, 2),
+                    })
+                    if len(LAST_YDL_TRACE) > 10:
+                        del LAST_YDL_TRACE[:-10]
+                    return True, info, ""
+                except asyncio.TimeoutError:
+                    last_error = f"Timed out after {timeout}s"
+                    LAST_YDL_TRACE.append({
+                        "fast": fast_client,
+                        "remote": remote_ejs,
+                        "dl": download,
+                        "ok": False,
+                        "sec": round(time.perf_counter() - t_try, 2),
+                        "err": "timeout",
+                    })
+                    if len(LAST_YDL_TRACE) > 10:
+                        del LAST_YDL_TRACE[:-10]
+                    if ACTIVE_PROXY_URL and _mark_pair_result(cookie_id, proxy_id, False, "proxy timed out"):
+                        rotated = True
+                        break
+                    return False, None, last_error
+                except Exception as exc:
+                    last_error = str(exc)
+                    LAST_YDL_TRACE.append({
+                        "fast": fast_client,
+                        "remote": remote_ejs,
+                        "dl": download,
+                        "ok": False,
+                        "sec": round(time.perf_counter() - t_try, 2),
+                        "err": last_error[:120],
+                    })
+                    if len(LAST_YDL_TRACE) > 10:
+                        del LAST_YDL_TRACE[:-10]
+                    log(f"⚠️ yt-dlp attempt (fast={fast_client}, remote={remote_ejs}) failed: {last_error[:140]}")
+                    if _mark_pair_result(cookie_id, proxy_id, False, last_error):
+                        rotated = True
+                        break
+            if not rotated:
+                break
     return False, None, last_error
 
 
@@ -577,11 +1120,12 @@ def _store_ram_bucket(bucket: str, video_id: str, timestamp: float, data: dict):
     store[video_id] = (timestamp, data)
 
 
-def _cache_extracted_urls(video_id: str, info_data: dict):
+def _cache_extracted_urls(video_id: str, info_data: dict, proxy_url: Optional[str] = None):
     """Save solved direct CDN URLs so follow-up /download calls skip yt-dlp extraction."""
     if not info_data:
         return
     now = time.time()
+    used_proxy = ACTIVE_PROXY_URL if proxy_url is None else proxy_url
     duration = int(info_data.get("duration") or 0)
     formats_map = {}
     best_m4a = None
@@ -615,6 +1159,7 @@ def _cache_extracted_urls(video_id: str, info_data: dict):
             "abr": float(fmt.get("abr") or fmt.get("tbr") or 0),
             "tbr": float(fmt.get("tbr") or 0),
             "extracted_at": now,
+            "proxy": used_proxy,
         }
         formats_map[fmt_id] = entry
         if vcodec == "none" and acodec != "none":
@@ -686,6 +1231,7 @@ def _live_plan_from_cached_urls(video_id: str, media_type: str, format_id: Optio
             "protocol": (entry.get("protocol") or "").lower(),
             "filesize": entry.get("filesize"),
             "extracted_at": entry.get("extracted_at") or payload.get("extracted_at") or ts,
+            "proxy": entry.get("proxy"),
         }
 
     if media_type == "audio":
@@ -1359,6 +1905,7 @@ async def download_audio(video_id: str, format_id: Optional[str] = None):
                         "protocol": (f.get("protocol") or "").lower(),
                         "filesize": f.get("filesize") or f.get("filesize_approx") or None,
                         "extracted_at": extracted_at,
+                        "proxy": ACTIVE_PROXY_URL,
                     }
                     for f in rf
                     if f.get("url")
@@ -1593,6 +2140,7 @@ async def download_video(video_id: str, format_id: Optional[str] = None):
                         "protocol": (f.get("protocol") or "").lower(),
                         "filesize": f.get("filesize") or f.get("filesize_approx") or None,
                         "extracted_at": extracted_at,
+                        "proxy": ACTIVE_PROXY_URL,
                     }
                     for f in rf
                     if f.get("url")
@@ -1940,6 +2488,8 @@ async def _ytdlp_pipe_stream_response(request: Request, video_id: str, fmt_expr:
         ]
         if cookie_path:
             cmd.extend(["--cookies", cookie_path])
+        if ACTIVE_PROXY_URL:
+            cmd.extend(["--proxy", ACTIVE_PROXY_URL])
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -2043,6 +2593,9 @@ async def _live_progressive_proxy_response(
         session.headers.update({"Accept-Encoding": "identity"})
         if base_headers:
             session.headers.update(base_headers)
+        inp_proxy = inp.get("proxy")
+        if inp_proxy:
+            session.proxies.update({"http": inp_proxy, "https": inp_proxy})
 
         def fetch_chunk(start: int, end: int):
             resp = session.get(url, headers={"Range": f"bytes={start}-{end}"}, timeout=20)
@@ -2274,6 +2827,8 @@ async def _live_ffmpeg_stream_response(request: Request, video_id: str, plan: di
     for inp in plan["inputs"]:
         hdrs = "".join(f"{k}: {v}\r\n" for k, v in (inp.get("headers") or {}).items() if k.lower() != "range")
         d_spec = ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3"]
+        if inp.get("proxy") and str(inp["proxy"]).startswith(("http://", "https://")):
+            d_spec.extend(["-http_proxy", inp["proxy"]])
         if hdrs:
             d_spec.extend(["-headers", hdrs])
         d_spec.extend(["-i", inp["url"]])
@@ -2564,8 +3119,111 @@ async def clear_cache():
 # ROOT
 # =========================================================
 
+@app.get("/pool/status")
+async def pool_status():
+    return _pool_status_payload()
+
+
+@app.post("/pool/reload")
+async def pool_reload():
+    global _FAST_YDL
+    with _POOL_LOCK:
+        _reload_pool_unlocked(preserve_stats=True)
+        _FAST_YDL = None
+    return _pool_status_payload()
+
+
+@app.post("/pool/reset")
+async def pool_reset():
+    global _FAST_YDL
+    with _POOL_LOCK:
+        for lst in (_POOL["cookies"], _POOL["proxies"]):
+            for e in lst:
+                if e["usable"]:
+                    e["status"] = "standby"
+                    e["consecutive_fails"] = 0
+                    e["cooldown_until"] = 0.0
+                    e["dead_at"] = 0.0
+                    e["last_error"] = ""
+        _POOL["last_rotation"] = None
+        _select_pair_unlocked(0)
+        _FAST_YDL = None
+    return _pool_status_payload()
+
+
+@app.post("/pool/rotate")
+async def pool_rotate():
+    global _FAST_YDL
+    with _POOL_LOCK:
+        next_idx = _POOL["pair_index"] + 1
+        _select_pair_unlocked(next_idx)
+        _FAST_YDL = None
+    return _pool_status_payload()
+
+
+@app.post("/pool/select")
+async def pool_select(
+    cookie_id: Optional[str] = Query(None),
+    proxy_id: Optional[str] = Query(None),
+):
+    global _FAST_YDL
+    with _POOL_LOCK:
+        c_obj = next((c for c in _POOL["cookies"] if c["id"] == cookie_id), None) if cookie_id else None
+        p_obj = next((p for p in _POOL["proxies"] if p["id"] == proxy_id), None) if proxy_id else None
+        if cookie_id and not c_obj:
+            raise HTTPException(status_code=404, detail="Cookie entry not found")
+        if proxy_id and not p_obj:
+            raise HTTPException(status_code=404, detail="Proxy entry not found")
+
+        if p_obj and p_obj["usable"]:
+            p_obj["status"] = "standby"
+            p_obj["consecutive_fails"] = 0
+            p_obj["cooldown_until"] = 0.0
+            p_obj["dead_at"] = 0.0
+            usable_p = [p for p in _POOL["proxies"] if p["usable"]]
+            slot = usable_p.index(p_obj)
+            if not c_obj:
+                usable_c = [c for c in _POOL["cookies"] if c["usable"]]
+                c_obj = usable_c[slot % len(usable_c)] if usable_c else None
+        if c_obj and c_obj["usable"]:
+            c_obj["status"] = "standby"
+            c_obj["consecutive_fails"] = 0
+            c_obj["cooldown_until"] = 0.0
+            c_obj["dead_at"] = 0.0
+            if not p_obj and not [p for p in _POOL["proxies"] if p["usable"]]:
+                usable_c = [c for c in _POOL["cookies"] if c["usable"]]
+                _POOL["pair_index"] = usable_c.index(c_obj)
+        if c_obj is None:
+            c_obj = next((c for c in _POOL["cookies"] if c["id"] == _POOL["active_cookie_id"]), None)
+        if p_obj is None and [p for p in _POOL["proxies"] if p["usable"]]:
+            p_obj = next((p for p in _POOL["proxies"] if p["id"] == _POOL["active_proxy_id"]), None)
+
+        for c in _POOL["cookies"]:
+            if c["usable"] and c["status"] == "active":
+                c["status"] = "standby"
+        for p in _POOL["proxies"]:
+            if p["usable"] and p["status"] == "active":
+                p["status"] = "standby"
+        if c_obj and c_obj["usable"]:
+            c_obj["status"] = "active"
+        if p_obj and p_obj["usable"]:
+            p_obj["status"] = "active"
+        _sync_master_cookie_unlocked(c_obj if (c_obj and c_obj["usable"]) else None, p_obj if (p_obj and p_obj["usable"]) else None)
+        _FAST_YDL = None
+    return _pool_status_payload()
+
+
+@app.get("/active")
+async def active_browser_endpoint(request: Request):
+    """JSON active/dead cookies & proxy report, or Active Browser UI when opened in browser."""
+    if "text/html" in request.headers.get("accept", ""):
+        return await ui_page()
+    return _pool_status_payload()
+
+
 @app.get("/health")
 async def health():
+    pstat = _pool_status_payload()
     return {
         "status": "ok",
         "service": "ANNIEMUSIC YouTube API",
@@ -2578,6 +3236,19 @@ async def health():
         "max_ytdlp_pipe_streams": MAX_YTDLP_PIPE_STREAMS,
         "max_proxy_streams": MAX_PROXY_STREAMS,
         "active_slots": dict(ACTIVE_STREAM_SLOTS),
+        "pool_summary": {
+            "mode": pstat["mode"],
+            "total_cookies": pstat["total_cookies"],
+            "active_cookies": pstat["active_cookies"],
+            "dead_cookies": pstat["dead_cookies"],
+            "total_proxies": pstat["total_proxies"],
+            "active_proxies": pstat["active_proxies"],
+            "dead_proxies": pstat["dead_proxies"],
+            "current": {
+                "cookie": pstat["current"]["cookie"],
+                "proxy": pstat["current"]["proxy"],
+            },
+        },
         "js_runtimes": JS_RUNTIMES,
         "trace": LAST_YDL_TRACE[-5:],
     }

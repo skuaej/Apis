@@ -1,0 +1,1 @@
+﻿# Put proxy URL for slot 2 here (pairs with cookies2.txt)

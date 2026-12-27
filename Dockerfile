@@ -20,6 +20,8 @@ COPY requirements.txt .
 RUN pip install -r requirements.txt
 
 COPY app.py index.html cookies.txt* ./
+COPY cookies ./cookies
+COPY proxies ./proxies
 
 RUN mkdir -p /tmp/cache
 ENV CACHE_DIR=/tmp/cache

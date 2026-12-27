@@ -329,6 +329,50 @@
       border-color: var(--accent);
       background: rgba(99, 102, 241, 0.16);
     }
+    .pool-summary {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 10px 0 12px;
+    }
+    .pool-pill {
+      padding: 6px 10px;
+      border-radius: 999px;
+      background: var(--card-2);
+      border: 1px solid var(--border);
+      font-size: 0.78rem;
+      color: var(--text);
+    }
+    .pool-pill strong { color: var(--accent-2); }
+    .pool-badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.7rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .pool-badge.active { background: rgba(16, 185, 129, 0.2); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.45); }
+    .pool-badge.standby { background: rgba(34, 211, 238, 0.16); color: #22d3ee; border: 1px solid rgba(34, 211, 238, 0.4); }
+    .pool-badge.cooldown { background: rgba(245, 158, 11, 0.18); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.45); }
+    .pool-badge.dead { background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.45); }
+    .pool-badge.empty { background: rgba(148, 163, 184, 0.15); color: #94a3b8; border: 1px solid rgba(148, 163, 184, 0.35); }
+    .pool-detail {
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: 12px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+    }
+    .pool-detail-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 8px;
+      font-size: 0.85rem;
+    }
   </style>
 </head>
 <body>
@@ -346,6 +390,7 @@
       <div class="api-row">
         <input id="apiBase" type="text" value="https://apis-vgdq.onrender.com" readonly />
         <button type="button" class="btn" onclick="checkHealth()">Ping Render</button>
+        <button type="button" class="btn primary" id="activeBrowserBtn" onclick="togglePoolPanel()">Active Browser</button>
       </div>
 
       <label for="searchInput">Search YouTube</label>
@@ -373,6 +418,39 @@
           <button type="button" class="btn" id="detailsBtn" onclick="fetchDetails()">Refresh /details</button>
           <button type="button" class="btn primary" id="streamBtn" onclick="fetchStream()">Download &amp; Play</button>
         </div>
+      </div>
+    </div>
+
+    <div class="card hidden" id="poolCard">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <label style="margin:0;color:var(--accent-2);font-weight:600;">Active Cookies &amp; Proxy Browser (<a href="/active" target="_blank" style="color:var(--accent-2);">/active</a>)</label>
+        <div class="actions">
+          <button type="button" class="btn" onclick="loadPoolStatus()">Refresh</button>
+          <button type="button" class="btn" onclick="poolAction('/pool/reload')">Reload Folders</button>
+          <button type="button" class="btn" onclick="poolAction('/pool/rotate')">Rotate Next</button>
+          <button type="button" class="btn" onclick="poolAction('/pool/reset')">Reset to 1st</button>
+        </div>
+      </div>
+      <div class="pool-summary" id="poolSummary"></div>
+      <div class="quality-cols">
+        <div class="quality-box">
+          <h3>Cookies Pool (click item for values)</h3>
+          <div class="q-list" id="cookiesPoolList"></div>
+        </div>
+        <div class="quality-box">
+          <h3>Proxy Pool (click item for values)</h3>
+          <div class="q-list" id="proxiesPoolList"></div>
+        </div>
+      </div>
+      <div class="pool-detail hidden" id="poolInspector">
+        <div class="pool-detail-head">
+          <strong id="inspectorTitle">Selected Item</strong>
+          <div class="actions">
+            <button type="button" class="btn primary hidden" id="inspectorActivateBtn" onclick="activateInspected()">Activate Now</button>
+          </div>
+        </div>
+        <div class="result-sub" id="inspectorMeta" style="margin-bottom:8px;"></div>
+        <pre id="inspectorValue"></pre>
       </div>
     </div>
 
@@ -766,8 +844,115 @@
       }
     }
 
+    let poolCache = null;
+    let inspectedItem = null;
+
+    function togglePoolPanel(forceOpen) {
+      const card = document.getElementById("poolCard");
+      const open = forceOpen === true ? true : card.classList.contains("hidden");
+      card.classList.toggle("hidden", !open);
+      if (open) loadPoolStatus();
+    }
+
+    async function loadPoolStatus() {
+      try {
+        const res = await fetch(`${getApiBase()}/pool/status`);
+        const data = await res.json();
+        poolCache = data;
+        renderPoolPanel(data);
+      } catch (e) {
+        document.getElementById("poolSummary").innerHTML = `<span class="pool-pill">Failed to load pool: ${escapeHtml(e.message)}</span>`;
+      }
+    }
+
+    async function poolAction(path) {
+      try {
+        const res = await fetch(`${getApiBase()}${path}`, { method: "POST" });
+        const data = await res.json();
+        poolCache = data;
+        renderPoolPanel(data);
+      } catch (e) {
+        alert("Action failed: " + e.message);
+      }
+    }
+
+    function renderPoolPanel(data) {
+      const cur = data.current || {};
+      const sum = document.getElementById("poolSummary");
+      sum.innerHTML = [
+        `<span class="pool-pill">Mode: <strong>${escapeHtml(data.mode || "-")}</strong></span>`,
+        `<span class="pool-pill">Total Cookies: <strong>${data.total_cookies ?? 0}</strong> (Active: <strong>${data.active_cookies ?? 0}</strong>, Cooldown: <strong>${data.cooldown_cookies ?? 0}</strong>, Dead: <strong>${data.dead_cookies ?? 0}</strong>)</span>`,
+        `<span class="pool-pill">Total Proxies: <strong>${data.total_proxies ?? 0}</strong> (Active: <strong>${data.active_proxies ?? 0}</strong>, Cooldown: <strong>${data.cooldown_proxies ?? 0}</strong>, Dead: <strong>${data.dead_proxies ?? 0}</strong>)</span>`,
+        `<span class="pool-pill">Current Pair: <strong>${escapeHtml(cur.cookie || "none")}</strong> &harr; <strong>${escapeHtml(cur.proxy || "direct")}</strong></span>`
+      ].join("");
+
+      const cList = document.getElementById("cookiesPoolList");
+      const cookies = data.cookies || [];
+      cList.innerHTML = cookies.length ? cookies.map((c, idx) => `
+        <div class="q-item ${inspectedItem && inspectedItem.kind === "cookie" && inspectedItem.item.id === c.id ? "selected" : ""}" onclick="inspectPoolItem('cookie', ${idx})">
+          <span><strong>${escapeHtml(c.name)}</strong> (${c.cookie_count || 0} keys${c.paired_with ? ` &rarr; ${escapeHtml(c.paired_with)}` : ""})</span>
+          <span class="pool-badge ${escapeHtml(c.status)}">${c.is_current ? "ACTIVE NOW" : escapeHtml(c.status)}${c.cooldown_remaining ? ` ${c.cooldown_remaining}s` : ""}</span>
+        </div>
+      `).join("") : '<div class="result-sub">No cookies found in cookies/</div>';
+
+      const pList = document.getElementById("proxiesPoolList");
+      const proxies = data.proxies || [];
+      pList.innerHTML = proxies.length ? proxies.map((p, idx) => `
+        <div class="q-item ${inspectedItem && inspectedItem.kind === "proxy" && inspectedItem.item.id === p.id ? "selected" : ""}" onclick="inspectPoolItem('proxy', ${idx})">
+          <span><strong>${escapeHtml(p.name)}</strong> (${escapeHtml(p.masked_value || "")}${p.paired_with ? ` &harr; ${escapeHtml(p.paired_with)}` : ""})</span>
+          <span class="pool-badge ${escapeHtml(p.status)}">${p.is_current ? "ACTIVE NOW" : escapeHtml(p.status)}${p.cooldown_remaining ? ` ${p.cooldown_remaining}s` : ""}</span>
+        </div>
+      `).join("") : '<div class="result-sub">No proxies found in proxies/</div>';
+
+      if (inspectedItem) {
+        const arr = inspectedItem.kind === "cookie" ? cookies : proxies;
+        const freshIdx = arr.findIndex(x => x.id === inspectedItem.item.id);
+        if (freshIdx >= 0) inspectPoolItem(inspectedItem.kind, freshIdx, true);
+      } else if (cookies.length) {
+        const curIdx = cookies.findIndex(x => x.is_current);
+        inspectPoolItem("cookie", curIdx >= 0 ? curIdx : 0, true);
+      }
+    }
+
+    function inspectPoolItem(kind, idx, skipReRender) {
+      if (!poolCache) return;
+      const item = (kind === "cookie" ? poolCache.cookies : poolCache.proxies)[idx];
+      if (!item) return;
+      inspectedItem = { kind, item };
+      const box = document.getElementById("poolInspector");
+      box.classList.remove("hidden");
+      document.getElementById("inspectorTitle").textContent = `${kind.toUpperCase()}: ${item.name} [${item.is_current ? "ACTIVE NOW" : item.status.toUpperCase()}]`;
+      const metaParts = [
+        `Path: ${item.path}`,
+        `OK: ${item.success_count || 0}`,
+        `Fail: ${item.fail_count || 0}`,
+        item.paired_with ? `Paired: ${item.paired_with}` : null,
+        item.cooldown_remaining ? `Cooldown: ${item.cooldown_remaining}s` : null,
+        item.last_error ? `Last Error: ${item.last_error}` : null,
+      ].filter(Boolean);
+      if (kind === "cookie" && (item.domains || []).length) {
+        metaParts.push(`Domains: ${item.domains.join(", ")}`);
+      }
+      document.getElementById("inspectorMeta").textContent = metaParts.join(" | ");
+      document.getElementById("inspectorValue").textContent = item.value || item.preview || "(empty)";
+      const actBtn = document.getElementById("inspectorActivateBtn");
+      actBtn.classList.toggle("hidden", !item.usable);
+      if (!skipReRender) renderPoolPanel(poolCache);
+    }
+
+    async function activateInspected() {
+      if (!inspectedItem) return;
+      const param = inspectedItem.kind === "cookie"
+        ? `cookie_id=${encodeURIComponent(inspectedItem.item.id)}`
+        : `proxy_id=${encodeURIComponent(inspectedItem.item.id)}`;
+      await poolAction(`/pool/select?${param}`);
+    }
+
     document.getElementById("apiBase").value = RENDER_API;
     checkHealth();
+    if (window.location.pathname === "/active" || new URLSearchParams(window.location.search).get("tab") === "active") {
+      togglePoolPanel(true);
+    }
   </script>
 </body>
 </html>

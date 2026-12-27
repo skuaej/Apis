@@ -1,0 +1,1 @@
+﻿# Put Netscape YouTube cookies for slot 2 here (pairs with proxy2.txt)
