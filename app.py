@@ -1,5 +1,7 @@
 from contextlib import asynccontextmanager, contextmanager
 from concurrent.futures import ThreadPoolExecutor
+from queue import Empty, Queue
+import threading
 from fastapi import FastAPI, HTTPException, Header, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -345,7 +347,83 @@ def _release_memory():
             pass
 
 
+_FAST_YDL = None
+_FAST_YDL_LOCK = threading.Lock()
+_SEARCH_YDL_POOL: Queue = Queue()
+
+
+def _search_ydl_opts() -> dict:
+    return {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "noplaylist": True,
+        "cachedir": YTDLP_CACHE_DIR,
+        "source_address": "0.0.0.0",
+        "socket_timeout": 12,
+        "retries": 1,
+        "extract_flat": True,
+        "skip_download": True,
+        "check_formats": False,
+    }
+
+
+def _search_extract_sync(query_expr: str):
+    """Run flat YouTube search with a pooled cookie-free YoutubeDL instance."""
+    ydl = None
+    try:
+        ydl = _SEARCH_YDL_POOL.get_nowait()
+    except Empty:
+        ydl = yt_dlp.YoutubeDL(_search_ydl_opts())
+    try:
+        return ydl.extract_info(query_expr, download=False)
+    except Exception:
+        ydl = None
+        raise
+    finally:
+        if ydl is not None:
+            if _SEARCH_YDL_POOL.qsize() < 2:
+                _SEARCH_YDL_POOL.put(ydl)
+
+
+def _get_fast_ydl() -> yt_dlp.YoutubeDL:
+    global _FAST_YDL
+    if _FAST_YDL is None:
+        cookie_src = MASTER_COOKIES if (MASTER_COOKIES and os.path.isfile(MASTER_COOKIES)) else None
+        opts = _build_ydl_opts(cookie_src, extra_opts={"skip_download": True, "check_formats": False}, fast_client=True)
+        _FAST_YDL = yt_dlp.YoutubeDL(opts)
+    return _FAST_YDL
+
+
+def _extract_fast_sync(url: str, extra_opts: Optional[dict]):
+    global _FAST_YDL
+    with _FAST_YDL_LOCK:
+        ydl = _get_fast_ydl()
+        prev_fmt = ydl.params.get("format")
+        prev_sel = ydl.format_selector
+        fmt = (extra_opts or {}).get("format")
+        ydl.params["format"] = fmt
+        if fmt:
+            ydl.format_selector = ydl.build_format_selector(fmt)
+        else:
+            ydl.format_selector = None
+        try:
+            return ydl.extract_info(url, download=False)
+        except Exception:
+            _FAST_YDL = None
+            raise
+        finally:
+            if _FAST_YDL is ydl:
+                ydl.params["format"] = prev_fmt
+                ydl.format_selector = prev_sel
+            _release_memory()
+
+
 def _extract_sync(url: str, extra_opts: Optional[dict], remote_ejs: bool, fast_client: bool, download: bool):
+    if fast_client and not remote_ejs and not download:
+        keys = set((extra_opts or {}).keys())
+        if keys <= {"skip_download", "format"}:
+            return _extract_fast_sync(url, extra_opts)
     with ytdlp_cookie_file() as cookie_file:
         opts = _build_ydl_opts(
             cookie_file,
@@ -964,12 +1042,8 @@ async def search_youtube(
             data = await asyncio.wait_for(
                 loop.run_in_executor(
                     IO_EXECUTOR,
-                    _extract_sync,
+                    _search_extract_sync,
                     f"ytsearch{limit}:{query}",
-                    {"extract_flat": True, "skip_download": True},
-                    False,
-                    False,
-                    False,
                 ),
                 timeout=INFO_TIMEOUT,
             )
@@ -1981,8 +2055,9 @@ async def _live_progressive_proxy_response(
             tot = int(cr.split("/")[-1]) if "/" in cr and cr.split("/")[-1].isdigit() else None
             return data, tot
 
+        first_chunk_sz = 256 * 1024
         chunk_sz = 1024 * 1024
-        first_end = min(req_start + chunk_sz - 1, req_end) if req_end is not None else (req_start + chunk_sz - 1)
+        first_end = min(req_start + first_chunk_sz - 1, req_end) if req_end is not None else (req_start + first_chunk_sz - 1)
         extracted_at = float(inp.get("extracted_at") or 0)
         first_data = b""
         total_size = None
@@ -2094,7 +2169,14 @@ async def _spawn_ffmpeg_pipe(request: Request, video_id: str, input_specs: list,
     release_slot = await _acquire_stream_slot(FFMPEG_STREAM_SEMAPHORE, "ffmpeg-stream", "ffmpeg")
     proc = None
     try:
-        cmd = ["ffmpeg", "-loglevel", "error"]
+        cmd = [
+            "ffmpeg",
+            "-loglevel", "error",
+            "-probesize", "500000",
+            "-analyzeduration", "500000",
+            "-fflags", "+nobuffer+discardcorrupt",
+            "-flush_packets", "1",
+        ]
         for spec in input_specs:
             cmd.extend(spec)
 
